@@ -1,37 +1,48 @@
-import { Page } from 'rebrowser-puppeteer-core';
+import { type Page } from 'rebrowser-puppeteer-core';
 import { writeFile, mkdir } from 'fs/promises';
 import { join } from 'path';
 import { logger } from '@utils/logger';
-import { LLMService } from '@services/LLMService';
+import {
+  FALLBACK_CAPTCHA_KEYWORDS,
+  FALLBACK_EXCLUDE_KEYWORDS,
+} from '@modules/captcha/CaptchaDetector.constants';
+import {
+  CAPTCHA_PROVIDER_HINTS,
+  CAPTCHA_TYPES,
+  LEGACY_CAPTCHA_PROVIDER_HINT_ALIASES,
+  LEGACY_CAPTCHA_TYPE_ALIASES,
+} from '@modules/captcha/types';
+import type {
+  AICaptchaDetectionResult,
+  CaptchaProviderHint,
+  CaptchaType,
+  CaptchaPageInfo,
+} from '@modules/captcha/types';
 
-export interface AICaptchaDetectionResult {
-  detected: boolean;
-  type?: 'slider' | 'image' | 'recaptcha' | 'hcaptcha' | 'cloudflare' | 'text_input' | 'none';
-  confidence: number;
-  reasoning: string;
-  location?: {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  };
-  screenshot?: string;
-  screenshotPath?: string;
-  vendor?: string;
-  suggestions?: string[];
-}
+// Re-export for backward compatibility
+export type { AICaptchaDetectionResult } from '@modules/captcha/types';
+
+const OVERRIDE_CAPTCHA_KEYWORDS = FALLBACK_CAPTCHA_KEYWORDS;
+
+const OVERRIDE_ELEMENT_SIGNALS = [
+  'captcha',
+  'challenge',
+  'slider',
+  'widget',
+  'checkbox',
+  'sitekey',
+  'browser-check',
+  'security-check',
+] as const;
 
 export class AICaptchaDetector {
-  private llm: LLMService;
-  private screenshotDir: string;
-  private hasLoggedVisionFallback = false;
+  protected screenshotDir: string;
 
-  constructor(llm: LLMService, screenshotDir: string = './screenshots') {
-    this.llm = llm;
+  constructor(screenshotDir: string = './screenshots') {
     this.screenshotDir = screenshotDir;
   }
 
-  private async saveScreenshot(screenshotBase64: string): Promise<string> {
+  protected async saveScreenshot(screenshotBase64: string): Promise<string> {
     try {
       await mkdir(this.screenshotDir, { recursive: true });
 
@@ -52,39 +63,31 @@ export class AICaptchaDetector {
 
   async detect(page: Page): Promise<AICaptchaDetectionResult> {
     try {
-      logger.info('Running AI captcha detection...');
-
-      const screenshot = await page.screenshot({
-        encoding: 'base64',
-        fullPage: false,
-      });
+      logger.info('Running rule-based captcha detection...');
 
       const pageInfo = await this.getPageInfo(page);
-
-      const analysis = await this.analyzeWithAI(screenshot as string, pageInfo);
-
-      logger.info(
-        `AI CAPTCHA detection result: ${analysis.detected ? 'detected' : 'not_detected'} (confidence: ${analysis.confidence}%)`
+      const result = this.applyLocalGuardrails(
+        pageInfo,
+        this.evaluateFallbackTextAnalysis(pageInfo),
       );
 
-      return analysis;
+      logger.info(
+        `CAPTCHA detection result: ${result.detected ? 'detected' : 'not_detected'} (confidence: ${result.confidence}%)`,
+      );
+
+      return result;
     } catch (error) {
-      logger.error('AI CAPTCHA detection failed', error);
+      logger.error('CAPTCHA detection failed', error);
       return {
         detected: false,
+        type: 'none',
         confidence: 0,
-        reasoning: `AI detection error: ${error instanceof Error ? error.message : String(error)}`,
+        reasoning: `Detection error: ${error instanceof Error ? error.message : String(error)}`,
       };
     }
   }
 
-  private async getPageInfo(page: Page): Promise<{
-    url: string;
-    title: string;
-    bodyText: string;
-    hasIframes: boolean;
-    suspiciousElements: string[];
-  }> {
+  protected async getPageInfo(page: Page): Promise<CaptchaPageInfo> {
     const url = page.url();
     const title = await page.title();
 
@@ -101,10 +104,10 @@ export class AICaptchaDetector {
         '[class*="verify"]',
         '[id*="verify"]',
         '[class*="challenge"]',
-        'iframe[src*="recaptcha"]',
-        'iframe[src*="hcaptcha"]',
-        '.geetest_holder',
-        '#nc_1_wrapper',
+        'iframe[src*="captcha" i]',
+        'iframe[src*="challenge" i]',
+        '[data-sitekey]',
+        '[class*="browser-check"]',
       ];
 
       for (const selector of captchaSelectors) {
@@ -128,339 +131,152 @@ export class AICaptchaDetector {
     };
   }
 
-  private async analyzeWithAI(
-    screenshot: string,
-    pageInfo: {
-      url: string;
-      title: string;
-      bodyText: string;
-      hasIframes: boolean;
-      suspiciousElements: string[];
+  protected normalizeCaptchaType(type: unknown, detected: boolean): CaptchaType {
+    if (!detected) {
+      return 'none';
     }
-  ): Promise<AICaptchaDetectionResult> {
-    const prompt = this.buildAnalysisPrompt(pageInfo);
 
-    try {
-      logger.info('Starting AI captcha analysis...');
-
-      const response = await this.llm.analyzeImage(screenshot, prompt);
-
-      logger.info('AI analysis completed. Parsing response...');
-
-      return this.parseAIResponse(response, '');
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const visionUnsupported = errorMessage.includes('does not support image analysis');
-
-      if (visionUnsupported) {
-        if (!this.hasLoggedVisionFallback) {
-          logger.warn(
-            'Configured model does not support vision. Falling back to external analysis guidance.'
-          );
-          this.hasLoggedVisionFallback = true;
-        }
-
-        const screenshotPath = await this.saveScreenshot(screenshot);
-
-        return {
-          detected: false,
-          type: 'none',
-          confidence: 0,
-          reasoning:
-            'The configured MCP model does not support image analysis and requires external AI assistance.\n\n' +
-            'A screenshot has been saved (see screenshotPath).\n' +
-            'The analysis prompt is included below.\n\n' +
-            'Use a vision-capable model (for example GPT-4o or Claude 3) to analyze the screenshot and determine whether a captcha is present.\n\n' +
-            '---\n\n' +
-            `${prompt}\n\n` +
-            '---\n\n' +
-            'Review the file at screenshotPath with the prompt above.',
-          screenshotPath,
-          vendor: 'external-ai-required',
-          suggestions: [
-            `Use a vision-capable model to analyze the screenshot: ${screenshotPath}`,
-            'Reuse the prompt embedded in the reasoning field',
-            'After analysis, manually decide whether captcha handling is required',
-            'Or configure MCP with a vision-capable model (for example gpt-4o or claude-3-opus)',
-          ],
-        };
+    if (typeof type === 'string') {
+      if (CAPTCHA_TYPES.includes(type as (typeof CAPTCHA_TYPES)[number])) {
+        return type as CaptchaType;
       }
 
-      logger.error('AI captcha analysis failed:', errorMessage);
-      logger.info('Falling back to rule-based captcha detection');
-      return this.fallbackTextAnalysis(pageInfo);
+      const alias = LEGACY_CAPTCHA_TYPE_ALIASES[type.toLowerCase()];
+      if (alias) {
+        return alias;
+      }
     }
+
+    return 'unknown';
   }
 
-  private buildAnalysisPrompt(pageInfo: {
-    url: string;
-    title: string;
-    bodyText: string;
-    hasIframes: boolean;
-    suspiciousElements: string[];
-  }): string {
-    return `# 
-
-## 
-，（CAPTCHA），。
-
-## 
-\`\`\`json
-{
-  "url": "${pageInfo.url}",
-  "title": "${pageInfo.title}",
-  "hasIframes": ${pageInfo.hasIframes},
-  "suspiciousElements": ${JSON.stringify(pageInfo.suspiciousElements)},
-  "bodyTextPreview": "${pageInfo.bodyText.substring(0, 200).replace(/"/g, '\\"')}..."
-}
-\`\`\`
-
-## 
-
-### 1. （Interactive CAPTCHA）
-**1.1 （Slider CAPTCHA）**
-- ****: 、
-- ****: (Geetest)、、、
-- ****: 、、""
-- **DOM**: \`.geetest_slider\`, \`.nc_1_wrapper\`, \`.tcaptcha-transform\`
-
-**1.2 （Image CAPTCHA）**
-- ****: （""）
-- ****: reCAPTCHA v2、hCaptcha
-- ****: 3x34x4、
-- **DOM**: \`iframe[src*="recaptcha"]\`, \`.h-captcha\`
-
-**1.3 （Text CAPTCHA）**
-- ****: /
-- ****: 、
-- ****: ""
-
-### 2. （Automatic CAPTCHA）
-**2.1 reCAPTCHA v3**
-- ****: ，reCAPTCHA
-- ****: "Protected by reCAPTCHA" 
-
-**2.2 Cloudflare Turnstile**
-- ****: "" / "Checking your browser"
-- ****: Cloudflare logo、、Ray ID
-
-### 3. （False Positives - ）
-**3.1 **
--  、、
--  ""（）
--  ""（）
-
-**3.2 **
--  、
--  、
--  
-
-**3.3 UI**
--  Range slider、Progress bar
--  Carousel、Swiper
--  、
-
-## 
-
-### Step 1: 
-1. ：
-   -  + 
-   -  + 
-   - ""
-   - ""
-   - Cloudflare/reCAPTCHA logo
-
-### Step 2: 
-1. URL：
-   - \`/captcha\`, \`/challenge\`, \`/verify\`
-   - \`cdn-cgi/challenge\` (Cloudflare)
-   - \`recaptcha.net\`, \`hcaptcha.com\`
-
-2. ：
-   - ""、""、""
-   - "Verify", "Challenge", "Security Check"
-
-3. ：
-   - suspiciousElements → 
-   -  → 
-
-### Step 3: 
-1. ：
-   - ""、""
-   - ，
-   - →  \`detected: false\`
-
-2. /UI：
-   - 、、
-   - →  \`detected: false\`
-
-### Step 4: 
-- **90-100%**:  + DOM
-- **70-89%**: ，DOM
-- **50-69%**: ，
-- **0-49%**: 
-
-## 
-
-**JSON Schema**:
-
-\`\`\`json
-{
-  "detected": boolean,
-  "type": "slider" | "image" | "recaptcha" | "hcaptcha" | "cloudflare" | "text_input" | "none",
-  "confidence": number,
-  "reasoning": string,
-  "location": {
-    "x": number,
-    "y": number,
-    "width": number,
-    "height": number
-  } | null,
-  "vendor": "geetest" | "tencent" | "aliyun" | "recaptcha" | "hcaptcha" | "cloudflare" | "unknown",
-  "suggestions": string[]
-}
-\`\`\`
-
-### 
-- **detected**: （）
-- **type**: （）
-- **confidence**: （0-100）
-- **reasoning**: （200，）
-- **location**: （，null）
-- **vendor**: （"unknown"）
-- **suggestions**: （，2-3）
-
-### 
-
-**1: **
-\`\`\`json
-{
-  "detected": true,
-  "type": "slider",
-  "confidence": 95,
-  "reasoning": "：1) ；2) ''；3) DOM.geetest_slider。。",
-  "location": {
-    "x": 450,
-    "y": 300,
-    "width": 320,
-    "height": 180
-  },
-  "vendor": "geetest",
-  "suggestions": [
-    "",
-    "captcha_wait",
-    "，"
-  ]
-}
-\`\`\`
-
-**2:  - **
-\`\`\`json
-{
-  "detected": false,
-  "type": "none",
-  "confidence": 95,
-  "reasoning": "''''，，。，。",
-  "location": null,
-  "vendor": "unknown",
-  "suggestions": [
-    "，",
-    ""
-  ]
-}
-\`\`\`
-
-**3: **
-\`\`\`json
-{
-  "detected": false,
-  "type": "none",
-  "confidence": 98,
-  "reasoning": "，、。，suspiciousElements，URL。",
-  "location": null,
-  "vendor": "unknown",
-  "suggestions": [
-    "，",
-    ""
-  ]
-}
-\`\`\`
-
-## 
-
-1. ****:  \`detected: false\`，
-2. ****:  > DOM > 
-3. ****: URL、、DOM、
-4. ****: reasoning
-5. ****: suggestions
-
-，JSON。`;
-  }
-
-  private parseAIResponse(response: string, screenshotPath: string): AICaptchaDetectionResult {
-    try {
-      const jsonMatch =
-        response.match(/```json\s*([\s\S]*?)\s*```/) || response.match(/\{[\s\S]*\}/);
-
-      if (!jsonMatch) {
-        throw new Error('AIJSON');
+  protected normalizeProviderHint(
+    providerHint: unknown,
+    detected: boolean,
+  ): CaptchaProviderHint | undefined {
+    if (typeof providerHint === 'string') {
+      if (
+        CAPTCHA_PROVIDER_HINTS.includes(providerHint as (typeof CAPTCHA_PROVIDER_HINTS)[number])
+      ) {
+        return providerHint as CaptchaProviderHint;
       }
 
-      const jsonStr = jsonMatch[1] || jsonMatch[0];
-      const result = JSON.parse(jsonStr);
-
-      return {
-        detected: result.detected || false,
-        type: result.type || 'none',
-        confidence: result.confidence || 0,
-        reasoning: result.reasoning || '',
-        location: result.location,
-        vendor: result.vendor,
-        suggestions: result.suggestions || [],
-        screenshotPath: screenshotPath || undefined,
-      };
-    } catch (error) {
-      logger.error('Failed to parse AI CAPTCHA response', error);
-
-      const detected =
-        response.toLowerCase().includes('detected') && response.toLowerCase().includes('true');
-
-      return {
-        detected,
-        confidence: detected ? 50 : 80,
-        reasoning: `AI parse failed, raw response: ${response.substring(0, 200)}`,
-        screenshotPath: screenshotPath || undefined,
-      };
+      const alias = LEGACY_CAPTCHA_PROVIDER_HINT_ALIASES[providerHint.toLowerCase()];
+      if (alias) {
+        return alias;
+      }
     }
+
+    return detected ? 'unknown' : undefined;
   }
 
-  private fallbackTextAnalysis(pageInfo: {
-    url: string;
-    title: string;
-    bodyText: string;
-    hasIframes: boolean;
-    suspiciousElements: string[];
-  }): AICaptchaDetectionResult {
-    logger.warn('Using fallback keyword-based CAPTCHA detection');
+  protected normalizeDetected(value: unknown): boolean {
+    if (typeof value === 'boolean') {
+      return value;
+    }
 
-    const hasCaptchaElements = pageInfo.suspiciousElements.length > 0;
-    const hasCaptchaKeywords =
-      pageInfo.title.toLowerCase().includes('captcha') ||
-      pageInfo.title.toLowerCase().includes('verify') ||
-      pageInfo.bodyText.toLowerCase().includes('captcha') ||
-      pageInfo.bodyText.toLowerCase().includes('verification');
+    if (typeof value === 'string') {
+      const normalized = value.trim().toLowerCase();
+      if (normalized === 'true') return true;
+      if (normalized === 'false') return false;
+    }
 
-    const detected = hasCaptchaElements && hasCaptchaKeywords;
+    if (typeof value === 'number') {
+      if (value === 1) return true;
+      if (value === 0) return false;
+    }
+
+    return false;
+  }
+
+  protected normalizeConfidence(confidence: unknown): number {
+    const normalized = Number(confidence);
+
+    if (!Number.isFinite(normalized)) {
+      return 0;
+    }
+
+    return Math.max(0, Math.min(100, normalized));
+  }
+
+  protected applyLocalGuardrails(
+    pageInfo: CaptchaPageInfo,
+    aiResult: AICaptchaDetectionResult,
+  ): AICaptchaDetectionResult {
+    if (aiResult.detected) {
+      return aiResult;
+    }
+
+    if (!this.hasStrongOverrideSignals(pageInfo)) {
+      return aiResult;
+    }
+
+    return {
+      ...this.evaluateFallbackTextAnalysis(pageInfo),
+      reasoning:
+        'AI reported no CAPTCHA, but local heuristics found strong CAPTCHA signals in the page context. / AI 判定为无验证码，但本地启发式在页面上下文中发现强信号。',
+      screenshotPath: aiResult.screenshotPath,
+    };
+  }
+
+  protected hasStrongCaptchaElementSignals(elements: string[]): boolean {
+    return elements.some((element) => {
+      const lowerElement = element.toLowerCase();
+      return OVERRIDE_ELEMENT_SIGNALS.some((signal) => lowerElement.includes(signal));
+    });
+  }
+
+  protected hasStrongOverrideSignals(pageInfo: CaptchaPageInfo): boolean {
+    const searchableText = `${pageInfo.title}\n${pageInfo.bodyText}`.toLowerCase();
+
+    const hasStrongElementSignal = this.hasStrongCaptchaElementSignals(pageInfo.suspiciousElements);
+
+    if (!hasStrongElementSignal) {
+      return false;
+    }
+
+    return OVERRIDE_CAPTCHA_KEYWORDS.some((keyword) => searchableText.includes(keyword));
+  }
+
+  protected evaluateFallbackTextAnalysis(pageInfo: CaptchaPageInfo): AICaptchaDetectionResult {
+    const searchableText = `${pageInfo.url}\n${pageInfo.title}\n${pageInfo.bodyText}`.toLowerCase();
+
+    const hasCaptchaElements = this.hasStrongCaptchaElementSignals(pageInfo.suspiciousElements);
+    const hasCaptchaKeywords = FALLBACK_CAPTCHA_KEYWORDS.some((keyword) =>
+      searchableText.includes(keyword),
+    );
+    const hasStrongCaptchaSignals = hasCaptchaElements && hasCaptchaKeywords;
+    const hasExcludedKeywords = FALLBACK_EXCLUDE_KEYWORDS.some((keyword) =>
+      searchableText.includes(keyword),
+    );
+
+    if (hasExcludedKeywords && !hasStrongCaptchaSignals) {
+      return {
+        detected: false,
+        type: 'none',
+        confidence: 95,
+        reasoning:
+          'Fallback heuristics matched OTP or account verification text, not a CAPTCHA. / 后备启发式匹配到一次性验证码或账户校验文本，不视为 CAPTCHA。',
+        suggestions: ['Continue the login or verification flow normally / 继续正常登录或验证流程'],
+      };
+    }
+    const detected = hasStrongCaptchaSignals;
 
     return {
       detected,
-      confidence: detected ? 60 : 90,
+      type: detected ? 'unknown' : 'none',
+      confidence: detected ? (hasExcludedKeywords ? 55 : 60) : 90,
       reasoning: detected
-        ? 'Fallback heuristics matched both suspicious elements and CAPTCHA keywords.'
-        : 'Fallback heuristics did not find strong CAPTCHA signals.',
+        ? hasExcludedKeywords
+          ? 'Fallback heuristics found strong CAPTCHA signals despite OTP-like wording on the page. / 后备启发式发现了强 CAPTCHA 信号，优先于页面上的一次性验证码类文案。'
+          : 'Fallback heuristics matched both suspicious elements and CAPTCHA keywords. / 后备启发式匹配到可疑元素和验证码关键词。'
+        : 'Fallback heuristics did not find strong CAPTCHA signals. / 后备启发式未找到强验证码信号。',
       suggestions: detected
-        ? ['Switch to headed mode if needed', 'Wait for manual completion before continuing']
-        : ['Solve the CAPTCHA manually if one is visible'],
+        ? [
+            'Switch to headed mode if needed / 如需要切换到有头模式',
+            'Wait for manual completion before continuing / 等待手动完成后继续',
+          ]
+        : ['Solve the CAPTCHA manually if one is visible / 如有可见验证码请手动解决'],
     };
   }
 

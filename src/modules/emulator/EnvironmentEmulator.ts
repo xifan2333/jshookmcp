@@ -9,12 +9,7 @@ import type {
 } from '@internal-types/index';
 import { logger } from '@utils/logger';
 import { chromeEnvironmentTemplate } from '@modules/emulator/templates/chrome-env';
-import type { LLMService } from '@services/LLMService';
 import type { Browser } from 'rebrowser-puppeteer-core';
-import {
-  generateMissingAPIImplementationsMessages,
-  generateMissingVariablesMessages,
-} from '@services/prompts/environment';
 import { generateEmulationCode, generateRecommendations } from '@modules/emulator/EmulatorCodeGen';
 import { findBrowserExecutable } from '@utils/browserExecutable';
 import { fetchRealEnvironmentData } from '@modules/emulator/EnvironmentEmulatorFetch';
@@ -39,13 +34,9 @@ interface MemberExpressionNodeLike {
 
 export class EnvironmentEmulator {
   private browser?: Browser;
-  private llm?: LLMService;
 
-  constructor(llm?: LLMService) {
-    this.llm = llm;
-    if (llm) {
-      logger.info('LLM service unavailable, skipping AI environment analysis');
-    }
+  constructor(legacyDependency?: unknown) {
+    void legacyDependency;
   }
 
   async analyze(options: EnvironmentEmulatorOptions): Promise<EnvironmentEmulatorResult> {
@@ -72,29 +63,13 @@ export class EnvironmentEmulator {
         variableManifest = await this.fetchRealEnvironment(
           browserUrl,
           detectedVariables,
-          extractDepth
+          extractDepth,
         );
       } else {
         variableManifest = this.buildManifestFromTemplate(detectedVariables, browserType);
       }
 
-      if (this.llm) {
-        logger.info(' AI...');
-        const aiInferredVars = await this.inferMissingVariablesWithAI(
-          code,
-          detectedVariables,
-          variableManifest,
-          browserType
-        );
-        Object.assign(variableManifest, { ...aiInferredVars, ...variableManifest });
-      }
-
       const missingAPIs = this.identifyMissingAPIs(detectedVariables, variableManifest);
-
-      if (this.llm && missingAPIs.length > 0) {
-        logger.info(` AI ${missingAPIs.length} API...`);
-        await this.generateMissingAPIImplementationsWithAI(missingAPIs, code, variableManifest);
-      }
 
       logger.info(' ...');
       const emulationCode = generateEmulationCode(variableManifest, targetRuntime, includeComments);
@@ -103,7 +78,7 @@ export class EnvironmentEmulator {
 
       const totalVariables = Object.values(detectedVariables).reduce(
         (sum, arr) => sum + arr.length,
-        0
+        0,
       );
       const autoFilledVariables = Object.keys(variableManifest).length;
       const manualRequiredVariables = missingAPIs.length;
@@ -150,16 +125,15 @@ export class EnvironmentEmulator {
         plugins: ['jsx', 'typescript'],
       });
 
-      const self = this;
       traverse(ast, {
-        MemberExpression(path) {
-          const fullPath = self.getMemberExpressionPath(path.node);
+        MemberExpression: (path) => {
+          const fullPath = this.getMemberExpressionPath(path.node);
           if (fullPath) {
             accessedPaths.add(fullPath);
           }
         },
 
-        Identifier(path) {
+        Identifier: (path) => {
           const name = path.node.name;
           if (
             [
@@ -198,7 +172,7 @@ export class EnvironmentEmulator {
       }
 
       for (const key of Object.keys(detected) as Array<keyof DetectedEnvironmentVariables>) {
-        detected[key] = Array.from(new Set(detected[key])).sort();
+        detected[key] = Array.from(new Set(detected[key])).toSorted();
       }
     } catch (error) {
       logger.warn('AST analysis failed', error);
@@ -254,13 +228,13 @@ export class EnvironmentEmulator {
     }
 
     for (const key of Object.keys(detected) as Array<keyof DetectedEnvironmentVariables>) {
-      detected[key] = Array.from(new Set(detected[key])).sort();
+      detected[key] = Array.from(new Set(detected[key])).toSorted();
     }
   }
 
   private buildManifestFromTemplate(
     detected: DetectedEnvironmentVariables,
-    _browserType: string
+    _browserType: string,
   ): UnknownRecord {
     const manifest: UnknownRecord = {};
     const template = chromeEnvironmentTemplate;
@@ -316,7 +290,7 @@ export class EnvironmentEmulator {
   private async fetchRealEnvironment(
     url: string,
     detected: DetectedEnvironmentVariables,
-    depth: number
+    depth: number,
   ): Promise<UnknownRecord> {
     const { manifest, browser } = await fetchRealEnvironmentData({
       browser: this.browser ?? undefined,
@@ -347,7 +321,7 @@ export class EnvironmentEmulator {
       }
       throw new Error(
         `Configured browser executable was not found: ${configuredPath}. ` +
-          'Set a valid executablePath or configure CHROME_PATH / PUPPETEER_EXECUTABLE_PATH / BROWSER_EXECUTABLE_PATH.'
+          'Set a valid executablePath or configure CHROME_PATH / PUPPETEER_EXECUTABLE_PATH / BROWSER_EXECUTABLE_PATH.',
       );
     }
 
@@ -357,14 +331,14 @@ export class EnvironmentEmulator {
     }
 
     logger.info(
-      'No explicit browser executable configured. Falling back to Puppeteer-managed browser resolution.'
+      'No explicit browser executable configured. Falling back to Puppeteer-managed browser resolution.',
     );
     return undefined;
   }
 
   private identifyMissingAPIs(
     detected: DetectedEnvironmentVariables,
-    manifest: UnknownRecord
+    manifest: UnknownRecord,
   ): MissingAPI[] {
     const missing: MissingAPI[] = [];
 
@@ -408,104 +382,6 @@ export class EnvironmentEmulator {
     }
   }
 
-  private async generateMissingAPIImplementationsWithAI(
-    missingAPIs: MissingAPI[],
-    code: string,
-    manifest: UnknownRecord
-  ): Promise<void> {
-    if (!this.llm || missingAPIs.length === 0) {
-      return;
-    }
-
-    try {
-      const apisToGenerate = missingAPIs.slice(0, 10);
-
-      const response = await this.llm.chat(
-        generateMissingAPIImplementationsMessages(apisToGenerate, code)
-      );
-
-      const jsonMatch =
-        response.content.match(/```json\s*([\s\S]*?)\s*```/) ||
-        response.content.match(/\{[\s\S]*\}/);
-
-      if (jsonMatch) {
-        const jsonStr = jsonMatch[1] || jsonMatch[0];
-        const implementations = JSON.parse(jsonStr) as unknown;
-        if (!this.isRecord(implementations)) {
-          return;
-        }
-
-        let addedCount = 0;
-        for (const [path, impl] of Object.entries(implementations)) {
-          if (typeof impl === 'string' && impl.trim()) {
-            manifest[path] = impl;
-            addedCount++;
-          }
-        }
-
-        logger.info(` AI ${addedCount} API`);
-      }
-    } catch (error) {
-      logger.error('AIAPI', error);
-    }
-  }
-
-  private async inferMissingVariablesWithAI(
-    code: string,
-    detected: DetectedEnvironmentVariables,
-    existingManifest: UnknownRecord,
-    browserType: string
-  ): Promise<UnknownRecord> {
-    if (!this.llm) {
-      return {};
-    }
-
-    try {
-      const allDetectedPaths = [
-        ...detected.window,
-        ...detected.document,
-        ...detected.navigator,
-        ...detected.location,
-        ...detected.screen,
-        ...detected.other,
-      ];
-
-      const missingPaths = allDetectedPaths.filter((path) => !(path in existingManifest));
-
-      if (missingPaths.length === 0) {
-        logger.info('Environment analysis complete, AI suggestions applied');
-        return {};
-      }
-
-      logger.info(` AI ${missingPaths.length} ...`);
-
-      const response = await this.llm.chat(
-        generateMissingVariablesMessages(browserType, missingPaths, code, existingManifest)
-      );
-
-      const jsonMatch =
-        response.content.match(/```json\s*([\s\S]*?)\s*```/) ||
-        response.content.match(/\{[\s\S]*\}/);
-
-      if (jsonMatch) {
-        const jsonStr = jsonMatch[1] || jsonMatch[0];
-        const inferredVars = JSON.parse(jsonStr) as unknown;
-        if (!this.isRecord(inferredVars)) {
-          logger.warn('AIJSON');
-          return {};
-        }
-        logger.info(` AI ${Object.keys(inferredVars).length} `);
-        return inferredVars;
-      }
-
-      logger.warn('AIJSON');
-      return {};
-    } catch (error) {
-      logger.error('AI', error);
-      return {};
-    }
-  }
-
   async cleanup(): Promise<void> {
     if (this.browser) {
       await this.browser.close();
@@ -518,15 +394,11 @@ export class EnvironmentEmulator {
   }
 
   private isIdentifierNode(node: unknown): node is IdentifierNodeLike {
-    return (
-      this.isRecord(node) && node.type === 'Identifier' && typeof node.name === 'string'
-    );
+    return this.isRecord(node) && node.type === 'Identifier' && typeof node.name === 'string';
   }
 
   private isStringLiteralNode(node: unknown): node is StringLiteralNodeLike {
-    return (
-      this.isRecord(node) && node.type === 'StringLiteral' && typeof node.value === 'string'
-    );
+    return this.isRecord(node) && node.type === 'StringLiteral' && typeof node.value === 'string';
   }
 
   private isMemberExpressionNode(node: unknown): node is MemberExpressionNodeLike {

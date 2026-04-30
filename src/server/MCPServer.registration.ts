@@ -14,30 +14,30 @@ export function resolveToolsForRegistration(): { tools: Tool[]; profile: ToolPro
 
   if (explicitDomains && explicitDomains.length > 0) {
     const tools = getToolsByDomains(explicitDomains);
-    logger.info(`Tool registration mode=domains [${explicitDomains.join(',')}], count=${tools.length}`);
+    logger.info(
+      `Tool registration mode=domains [${explicitDomains.join(',')}], count=${tools.length}`,
+    );
     const profile: ToolProfile =
-      explicitProfile === 'minimal' ||
-      explicitProfile === 'full' ||
-      explicitProfile === 'workflow' ||
-      explicitProfile === 'search'
+      explicitProfile === 'full' || explicitProfile === 'workflow' || explicitProfile === 'search'
         ? explicitProfile
-        : 'minimal';
+        : 'search';
     return { tools, profile };
   }
 
   let profile: ToolProfile;
   if (
-    explicitProfile === 'minimal' ||
     explicitProfile === 'full' ||
     explicitProfile === 'workflow' ||
     explicitProfile === 'search'
   ) {
     profile = explicitProfile;
   } else {
-    profile = 'minimal';
+    profile = 'search';
   }
 
   const tools = getToolsForProfile(profile);
-  logger.info(`Tool registration mode=${profile}, transport=${transportMode}, count=${tools.length}`);
+  logger.info(
+    `Tool registration mode=${profile}, transport=${transportMode}, count=${tools.length}`,
+  );
   return { tools, profile };
 }

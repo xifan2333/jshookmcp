@@ -26,66 +26,147 @@ describe('replayRequest', () => {
       new Response('ok', {
         status: 200,
         headers: { 'content-type': 'text/plain' },
-      })
+      }),
     );
 
     const result = await replayRequest(
       {
-        url: 'https://assets.example.com/main.js',
+        url: 'https://vmoranv.github.io/jshookmcp/assets/main.js',
         method: 'GET',
         headers: {},
       },
       {
         requestId: 'req-https',
         dryRun: false,
-      }
+      },
     );
 
     expect(result.dryRun).toBe(false);
-    expect(result.status).toBe(200);
+    expect((result as any).status).toBe(200);
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://assets.example.com/main.js',
+      'https://vmoranv.github.io/jshookmcp/assets/main.js',
       expect.objectContaining({
         method: 'GET',
         redirect: 'manual',
         headers: {},
-      })
+      }),
     );
   });
 
-  it('pins http requests to the resolved ip and preserves Host', async () => {
+  it('blocks remote http requests unless they are loopback', async () => {
+    const resolvedAddress = buildReservedDocIpv4();
+    lookupMock.mockResolvedValue({ address: resolvedAddress, family: 4 });
+    await expect(
+      replayRequest(
+        {
+          url: 'http://vmoranv.github.io/jshookmcp/assets/main.js',
+          method: 'GET',
+          headers: {},
+        },
+        {
+          requestId: 'req-http',
+          dryRun: false,
+        },
+      ),
+    ).rejects.toThrow(
+      'insecure HTTP is only allowed for loopback or explicitly authorized targets',
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('allows authorized non-loopback HTTP requests for exact hosts', async () => {
     const resolvedAddress = buildReservedDocIpv4();
     lookupMock.mockResolvedValue({ address: resolvedAddress, family: 4 });
     fetchMock.mockResolvedValue(
       new Response('ok', {
         status: 200,
         headers: { 'content-type': 'text/plain' },
-      })
+      }),
     );
 
     const result = await replayRequest(
       {
-        url: 'http://assets.example.com/main.js',
+        url: 'http://lab.example.com/assets/main.js',
         method: 'GET',
         headers: {},
       },
       {
-        requestId: 'req-http',
+        requestId: 'req-http-authorized',
         dryRun: false,
-      }
+        authorization: {
+          allowedHosts: ['lab.example.com'],
+          allowInsecureHttp: true,
+        },
+      },
     );
 
     expect(result.dryRun).toBe(false);
-    expect(result.status).toBe(200);
-    const [calledUrl, calledOptions] = fetchMock.mock.calls[0] as [string, Record<string, unknown>];
-    const parsed = new URL(calledUrl);
-    expect(parsed.protocol).toBe('http:');
-    expect(parsed.hostname).toBe(resolvedAddress);
-    expect(parsed.pathname).toBe('/main.js');
-    expect(calledOptions).toEqual(expect.objectContaining({
-      method: 'GET',
-      redirect: 'manual',
-      headers: { Host: 'assets.example.com' },
-    }));
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://203.0.113.10/assets/main.js',
+      expect.objectContaining({
+        method: 'GET',
+        redirect: 'manual',
+        headers: expect.objectContaining({
+          Host: 'lab.example.com',
+        }),
+      }),
+    );
+  });
+
+  it('allows authorized private CIDR targets over HTTPS', async () => {
+    fetchMock.mockResolvedValue(
+      new Response('ok', {
+        status: 200,
+        headers: { 'content-type': 'text/plain' },
+      }),
+    );
+
+    const result = await replayRequest(
+      {
+        url: 'https://10.0.0.8/assets/main.js',
+        method: 'GET',
+        headers: {},
+      },
+      {
+        requestId: 'req-private-authorized',
+        dryRun: false,
+        authorization: {
+          allowedCidrs: ['10.0.0.0/24'],
+          allowPrivateNetwork: true,
+        },
+      },
+    );
+
+    expect(result.dryRun).toBe(false);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://10.0.0.8/assets/main.js',
+      expect.objectContaining({
+        method: 'GET',
+        redirect: 'manual',
+      }),
+    );
+  });
+
+  it('rejects expired replay authorization before sending the request', async () => {
+    await expect(
+      replayRequest(
+        {
+          url: 'https://10.0.0.8/assets/main.js',
+          method: 'GET',
+          headers: {},
+        },
+        {
+          requestId: 'req-expired',
+          dryRun: false,
+          authorization: {
+            allowedCidrs: ['10.0.0.0/24'],
+            allowPrivateNetwork: true,
+            expiresAt: '2000-01-01T00:00:00.000Z',
+          },
+        },
+      ),
+    ).rejects.toThrow('authorization expired');
+
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

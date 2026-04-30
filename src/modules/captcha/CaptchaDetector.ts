@@ -1,47 +1,114 @@
-import { Page } from 'rebrowser-puppeteer-core';
+import { type Page } from 'rebrowser-puppeteer-core';
 import { logger } from '@utils/logger';
 import {
-  CAPTCHA_KEYWORDS,
-  CAPTCHA_SELECTORS,
-  EXCLUDE_KEYWORDS,
+  CAPTCHA_MATCH_RULES,
+  DOM_MATCH_RULES,
+  EXCLUDE_MATCH_RULES,
   EXCLUDE_SELECTORS,
 } from '@modules/captcha/CaptchaDetector.constants';
+import type {
+  CaptchaAssessment,
+  CaptchaCandidate,
+  CaptchaDetectionResult,
+  CaptchaDomRule,
+  CaptchaHeuristicRule,
+  CaptchaSignal,
+  CaptchaSignalSource,
+} from '@modules/captcha/types';
 
-export interface CaptchaDetectionResult {
-  detected: boolean;
-  type?:
-    | 'slider'
-    | 'image'
-    | 'recaptcha'
-    | 'hcaptcha'
-    | 'cloudflare'
-    | 'page_redirect'
-    | 'url_redirect'
-    | 'unknown';
-  selector?: string;
-  title?: string;
-  url?: string;
-  confidence: number;
-  vendor?:
-    | 'geetest'
-    | 'tencent'
-    | 'aliyun'
-    | 'cloudflare'
-    | 'akamai'
-    | 'datadome'
-    | 'perimeter-x'
-    | 'recaptcha'
-    | 'hcaptcha'
-    | 'unknown';
-  details?: unknown;
-  falsePositiveReason?: string;
-}
+// Re-export for backward compatibility
+export type { CaptchaDetectionResult } from '@modules/captcha/types';
 
 export class CaptchaDetector {
   private static readonly EXCLUDE_SELECTORS = EXCLUDE_SELECTORS;
-  private static readonly CAPTCHA_SELECTORS = CAPTCHA_SELECTORS;
-  private static readonly CAPTCHA_KEYWORDS = CAPTCHA_KEYWORDS;
-  private static readonly EXCLUDE_KEYWORDS = EXCLUDE_KEYWORDS;
+  private static readonly CAPTCHA_MATCH_RULES = CAPTCHA_MATCH_RULES;
+  private static readonly EXCLUDE_MATCH_RULES = EXCLUDE_MATCH_RULES;
+  private static readonly DOM_MATCH_RULES = DOM_MATCH_RULES;
+
+  async assess(page: Page): Promise<CaptchaAssessment> {
+    const checks: Array<{
+      source: CaptchaSignalSource;
+      run: () => Promise<CaptchaDetectionResult>;
+    }> = [
+      { source: 'url', run: () => this.checkUrl(page) },
+      { source: 'title', run: () => this.checkTitle(page) },
+      { source: 'dom', run: () => this.checkDOMElements(page) },
+      { source: 'text', run: () => this.checkPageText(page) },
+      { source: 'vendor', run: () => this.checkVendorSpecific(page) },
+    ];
+
+    const signals: CaptchaSignal[] = [];
+    const candidates: CaptchaCandidate[] = [];
+    let primaryDetection: CaptchaDetectionResult = {
+      detected: false,
+      type: 'none',
+      confidence: 0,
+    };
+
+    for (const check of checks) {
+      try {
+        const result = await check.run();
+        const signal = this.toAssessmentSignal(check.source, result);
+        if (signal) {
+          signals.push(signal);
+        }
+
+        const candidate = this.toAssessmentCandidate(check.source, result);
+        if (candidate) {
+          candidates.push(candidate);
+        }
+
+        if (result.detected && result.confidence >= primaryDetection.confidence) {
+          primaryDetection = result;
+        }
+      } catch (error) {
+        logger.warn(`CAPTCHA assessment check failed for source: ${check.source}`, error);
+      }
+    }
+
+    const score = signals
+      .filter((signal) => signal.kind === 'captcha')
+      .reduce((sum, signal) => sum + signal.confidence, 0);
+    const excludeScore = signals
+      .filter((signal) => signal.kind === 'exclude')
+      .reduce((sum, signal) => sum + signal.confidence, 0);
+
+    const confidence = primaryDetection.detected ? primaryDetection.confidence : 0;
+    const likelyCaptcha = candidates.length > 0 && (confidence >= 90 || score - excludeScore >= 70);
+
+    const recommendedNextStep = this.getRecommendedNextStep({
+      score,
+      excludeScore,
+      confidence,
+      candidateCount: candidates.length,
+      likelyCaptcha,
+    });
+
+    return {
+      signals,
+      candidates,
+      score,
+      excludeScore,
+      confidence,
+      likelyCaptcha,
+      recommendedNextStep,
+      primaryDetection: likelyCaptcha
+        ? primaryDetection
+        : {
+            detected: false,
+            type: 'none',
+            confidence: 0,
+            details:
+              candidates.length > 0
+                ? {
+                    candidates,
+                    reason: 'Signals were ambiguous and require higher-level policy or AI review.',
+                  }
+                : undefined,
+          },
+    };
+  }
+
   async detect(page: Page): Promise<CaptchaDetectionResult> {
     try {
       logger.info('Starting CAPTCHA detection checks');
@@ -72,242 +139,332 @@ export class CaptchaDetector {
       }
 
       logger.info('No CAPTCHA detected by current heuristics');
-      return { detected: false, confidence: 0 };
+      return { detected: false, type: 'none', confidence: 0 };
     } catch (error) {
       logger.error('CAPTCHA detection failed', error);
-      return { detected: false, confidence: 0 };
+      return { detected: false, type: 'none', confidence: 0 };
     }
   }
 
-  private async checkUrl(page: Page): Promise<CaptchaDetectionResult> {
-    const url = page.url();
-    const lowerUrl = url.toLowerCase();
-
-    for (const excludeKeyword of CaptchaDetector.EXCLUDE_KEYWORDS.url) {
-      if (lowerUrl.includes(excludeKeyword)) {
-        logger.debug(`URL matched exclusion keyword: ${excludeKeyword}`);
-        return { detected: false, confidence: 0, falsePositiveReason: `URL exclusion: ${excludeKeyword}` };
-      }
+  protected toAssessmentSignal(
+    source: CaptchaSignalSource,
+    result: CaptchaDetectionResult,
+  ): CaptchaSignal | null {
+    if (result.detected) {
+      return {
+        source,
+        kind: 'captcha',
+        value: this.getSignalValue(source, result),
+        confidence: result.confidence,
+        typeHint: result.type,
+        providerHint: result.providerHint,
+        details: result.details,
+      };
     }
 
-    for (const keyword of CaptchaDetector.CAPTCHA_KEYWORDS.url) {
-      if (lowerUrl.includes(keyword)) {
-        let type: CaptchaDetectionResult['type'] = 'url_redirect';
-        let vendor: CaptchaDetectionResult['vendor'] = 'unknown';
-        let confidence = 70;
-
-        if (url.includes('cloudflare') || url.includes('cdn-cgi')) {
-          type = 'cloudflare';
-          vendor = 'cloudflare';
-          confidence = 95;
-        } else if (url.includes('recaptcha')) {
-          type = 'recaptcha';
-          vendor = 'recaptcha';
-          confidence = 95;
-        } else if (url.includes('hcaptcha')) {
-          type = 'hcaptcha';
-          vendor = 'hcaptcha';
-          confidence = 95;
-        } else if (url.includes('geetest')) {
-          type = 'slider';
-          vendor = 'geetest';
-          confidence = 90;
-        }
-
-        if (confidence < 80) {
-          const domCheck = await this.verifyByDOM(page);
-          if (!domCheck) {
-            logger.debug(`URL keyword match in DOM, skipping: ${keyword}`);
-            return { detected: false, confidence: 0, falsePositiveReason: `URLDOM: ${keyword}` };
-          }
-          confidence = 85;
-        }
-
-        logger.warn(`CAPTCHA URL keyword detected: ${keyword} (confidence: ${confidence}%)`);
-        return {
-          detected: true,
-          type,
-          url,
-          vendor,
-          confidence,
-        };
-      }
+    if (result.falsePositiveReason) {
+      return {
+        source,
+        kind: 'exclude',
+        value: result.falsePositiveReason,
+        confidence: result.confidence,
+      };
     }
 
-    return { detected: false, confidence: 0 };
+    return null;
   }
 
-  private async checkTitle(page: Page): Promise<CaptchaDetectionResult> {
-    const title = await page.title();
-    const lowerTitle = title.toLowerCase();
-
-    for (const excludeKeyword of CaptchaDetector.EXCLUDE_KEYWORDS.title) {
-      if (lowerTitle.includes(excludeKeyword.toLowerCase())) {
-        logger.debug(`Title matched exclusion keyword: ${excludeKeyword}`);
-        return { detected: false, confidence: 0, falsePositiveReason: `Title exclusion: ${excludeKeyword}` };
-      }
+  protected toAssessmentCandidate(
+    source: CaptchaSignalSource,
+    result: CaptchaDetectionResult,
+  ): CaptchaCandidate | null {
+    if (!result.detected || result.type === 'none') {
+      return null;
     }
 
-    for (const keyword of CaptchaDetector.CAPTCHA_KEYWORDS.title) {
-      if (lowerTitle.includes(keyword)) {
-        const domCheck = await this.verifyByDOM(page);
-        if (!domCheck) {
-          logger.debug(`DOM keyword is common UI element, skipping: ${keyword}`);
-          return { detected: false, confidence: 0, falsePositiveReason: `DOM: ${keyword}` };
-        }
-
-        logger.warn(`CAPTCHA DOM keyword detected: ${keyword}`);
-        return {
-          detected: true,
-          type: 'page_redirect',
-          title,
-          confidence: 85,
-        };
-      }
-    }
-
-    return { detected: false, confidence: 0 };
+    return {
+      source,
+      value: this.getSignalValue(source, result),
+      confidence: result.confidence,
+      type: result.type,
+      providerHint: result.providerHint,
+    };
   }
 
-  private async checkDOMElements(page: Page): Promise<CaptchaDetectionResult> {
-    for (const selector of CaptchaDetector.CAPTCHA_SELECTORS.slider) {
+  protected getSignalValue(source: CaptchaSignalSource, result: CaptchaDetectionResult): string {
+    switch (source) {
+      case 'url':
+        return result.url ?? 'url-match';
+      case 'title':
+        return result.title ?? 'title-match';
+      case 'dom':
+        return result.selector ?? result.type;
+      case 'text':
+        return typeof result.details === 'object' && result.details && 'keyword' in result.details
+          ? String((result.details as Record<string, unknown>).keyword)
+          : result.type;
+      case 'vendor':
+      default:
+        return result.providerHint ?? result.type;
+    }
+  }
+
+  protected matchRule(
+    value: string,
+    rules: readonly CaptchaHeuristicRule[],
+  ): { rule: CaptchaHeuristicRule; matchText: string } | null {
+    for (const rule of rules) {
+      const match = value.match(rule.pattern);
+      if (match?.[0]) {
+        return { rule, matchText: match[0] };
+      }
+    }
+    return null;
+  }
+
+  protected async confirmRuleWithDOM(page: Page, rule: CaptchaHeuristicRule): Promise<boolean> {
+    if (!rule.requiresDomConfirmation) {
+      return true;
+    }
+
+    return this.verifyByDOM(page);
+  }
+
+  protected buildExcludeResult(
+    sourceLabel: string,
+    rule: CaptchaHeuristicRule,
+    matchText: string,
+  ): CaptchaDetectionResult {
+    logger.debug(`${sourceLabel} matched exclusion rule: ${rule.id}`);
+    return {
+      detected: false,
+      type: 'none',
+      confidence: rule.confidence,
+      falsePositiveReason: `${sourceLabel} exclusion: ${matchText}`,
+    };
+  }
+
+  protected buildCaptchaResult(payload: {
+    confidence: number;
+    type: CaptchaDetectionResult['type'];
+    providerHint?: CaptchaDetectionResult['providerHint'];
+    url?: string;
+    title?: string;
+    selector?: string;
+    details?: unknown;
+  }): CaptchaDetectionResult {
+    return {
+      detected: true,
+      confidence: payload.confidence,
+      type: payload.type,
+      providerHint: payload.providerHint,
+      url: payload.url,
+      title: payload.title,
+      selector: payload.selector,
+      details: payload.details,
+    };
+  }
+
+  protected async evaluateDomRule(
+    page: Page,
+    rule: CaptchaDomRule,
+  ): Promise<{ selector: string; rule: CaptchaDomRule } | null> {
+    for (const selector of rule.selectors) {
       const element = await page.$(selector);
-      if (element) {
+      if (!element) {
+        continue;
+      }
+
+      if (rule.requiresVisibility) {
         const isVisible = await element.isIntersectingViewport();
-        if (isVisible) {
-          const isRealSlider = await this.verifySliderElement(page, selector);
-          if (!isRealSlider) {
-            logger.debug(`Selector is generic, skipping: ${selector}`);
-            continue;
-          }
-
-          logger.warn(`CAPTCHA selector detected: ${selector}`);
-
-          let vendor: CaptchaDetectionResult['vendor'] = 'unknown';
-          if (selector.includes('geetest')) vendor = 'geetest';
-          else if (selector.includes('nc_') || selector.includes('aliyun')) vendor = 'aliyun';
-          else if (selector.includes('tcaptcha') || selector.includes('tencent'))
-            vendor = 'tencent';
-
-          return {
-            detected: true,
-            type: 'slider',
-            selector,
-            vendor,
-            confidence: 95,
-          };
+        if (!isVisible) {
+          continue;
         }
       }
-    }
 
-    for (const selector of CaptchaDetector.CAPTCHA_SELECTORS.recaptcha) {
-      const element = await page.$(selector);
-      if (element) {
-        logger.warn(`reCAPTCHA element detected: ${selector}`);
-        return {
-          detected: true,
-          type: 'recaptcha',
-          selector,
-          vendor: 'recaptcha',
-          confidence: 98,
-        };
+      if (rule.verifier === 'slider') {
+        const isRealSlider = await this.verifySliderElement(page, selector);
+        if (!isRealSlider) {
+          logger.debug(
+            `DOM rule ${rule.id} rejected selector after slider verification: ${selector}`,
+          );
+          continue;
+        }
       }
+
+      return { selector, rule };
     }
 
-    for (const selector of CaptchaDetector.CAPTCHA_SELECTORS.hcaptcha) {
-      const element = await page.$(selector);
-      if (element) {
-        logger.warn(`hCaptcha element detected: ${selector}`);
-        return {
-          detected: true,
-          type: 'hcaptcha',
-          selector,
-          vendor: 'hcaptcha',
-          confidence: 98,
-        };
-      }
-    }
-
-    for (const selector of CaptchaDetector.CAPTCHA_SELECTORS.cloudflare) {
-      const element = await page.$(selector);
-      if (element) {
-        logger.warn(`Cloudflare challenge detected: ${selector}`);
-        return {
-          detected: true,
-          type: 'cloudflare',
-          selector,
-          vendor: 'cloudflare',
-          confidence: 97,
-        };
-      }
-    }
-
-    return { detected: false, confidence: 0 };
+    return null;
   }
 
-  private async checkPageText(page: Page): Promise<CaptchaDetectionResult> {
+  private getRecommendedNextStep(input: {
+    score: number;
+    excludeScore: number;
+    confidence: number;
+    candidateCount: number;
+    likelyCaptcha: boolean;
+  }): CaptchaAssessment['recommendedNextStep'] {
+    if (input.candidateCount === 0) {
+      return 'ignore';
+    }
+
+    if (!input.likelyCaptcha) {
+      return 'ask_ai';
+    }
+
+    if (
+      input.confidence >= 95 ||
+      input.candidateCount >= 2 ||
+      input.score - input.excludeScore >= 120
+    ) {
+      return 'manual';
+    }
+
+    if (input.excludeScore > 0) {
+      return 'ask_ai';
+    }
+
+    return 'observe';
+  }
+
+  protected async checkUrl(page: Page): Promise<CaptchaDetectionResult> {
+    const url = page.url();
+    const excludeRule = this.matchRule(url, CaptchaDetector.EXCLUDE_MATCH_RULES.url);
+    if (excludeRule) {
+      return this.buildExcludeResult('URL', excludeRule.rule, excludeRule.matchText);
+    }
+
+    const matchRule = this.matchRule(url, CaptchaDetector.CAPTCHA_MATCH_RULES.url);
+    if (matchRule) {
+      const domConfirmed = await this.confirmRuleWithDOM(page, matchRule.rule);
+      if (!domConfirmed) {
+        logger.debug(`URL rule required DOM confirmation but none was found: ${matchRule.rule.id}`);
+        return {
+          detected: false,
+          type: 'none',
+          confidence: matchRule.rule.confidence,
+          falsePositiveReason: `URLDOM exclusion: ${matchRule.matchText}`,
+        };
+      }
+
+      logger.warn(`CAPTCHA URL signal detected (confidence: ${matchRule.rule.confidence}%)`);
+      return this.buildCaptchaResult({
+        confidence: matchRule.rule.confidence,
+        type: matchRule.rule.typeHint ?? 'url_redirect',
+        providerHint: matchRule.rule.providerHint,
+        url,
+        details: {
+          ruleId: matchRule.rule.id,
+          ruleLabel: matchRule.rule.label,
+          matchText: matchRule.matchText,
+        },
+      });
+    }
+
+    return { detected: false, type: 'none', confidence: 0 };
+  }
+
+  protected async checkTitle(page: Page): Promise<CaptchaDetectionResult> {
+    const title = await page.title();
+    const excludeRule = this.matchRule(title, CaptchaDetector.EXCLUDE_MATCH_RULES.title);
+    if (excludeRule) {
+      return this.buildExcludeResult('Title', excludeRule.rule, excludeRule.matchText);
+    }
+
+    const matchRule = this.matchRule(title, CaptchaDetector.CAPTCHA_MATCH_RULES.title);
+    if (matchRule) {
+      const domConfirmed = await this.confirmRuleWithDOM(page, matchRule.rule);
+      if (!domConfirmed) {
+        logger.debug(
+          `Title rule required DOM confirmation but none was found: ${matchRule.rule.id}`,
+        );
+        return {
+          detected: false,
+          type: 'none',
+          confidence: matchRule.rule.confidence,
+          falsePositiveReason: `TitleDOM exclusion: ${matchRule.matchText}`,
+        };
+      }
+
+      logger.warn(`CAPTCHA title rule detected: ${matchRule.rule.label}`);
+      return this.buildCaptchaResult({
+        confidence: matchRule.rule.confidence,
+        type: matchRule.rule.typeHint ?? 'page_redirect',
+        providerHint: matchRule.rule.providerHint,
+        title,
+        details: {
+          ruleId: matchRule.rule.id,
+          ruleLabel: matchRule.rule.label,
+          matchText: matchRule.matchText,
+        },
+      });
+    }
+
+    return { detected: false, type: 'none', confidence: 0 };
+  }
+
+  protected async checkDOMElements(page: Page): Promise<CaptchaDetectionResult> {
+    for (const rule of CaptchaDetector.DOM_MATCH_RULES) {
+      const matched = await this.evaluateDomRule(page, rule);
+      if (matched) {
+        logger.warn(`CAPTCHA DOM rule detected: ${rule.label} (${matched.selector})`);
+        return this.buildCaptchaResult({
+          confidence: rule.confidence,
+          type: rule.typeHint,
+          providerHint: rule.providerHint,
+          selector: matched.selector,
+          details: {
+            ruleId: rule.id,
+            ruleLabel: rule.label,
+          },
+        });
+      }
+    }
+
+    return { detected: false, type: 'none', confidence: 0 };
+  }
+
+  protected async checkPageText(page: Page): Promise<CaptchaDetectionResult> {
     const bodyText = await page.evaluate(() => document.body.innerText);
-
-    for (const excludeKeyword of CaptchaDetector.EXCLUDE_KEYWORDS.text) {
-      if (bodyText.includes(excludeKeyword)) {
-        logger.debug(`Body text matched exclusion keyword: ${excludeKeyword}`);
-        return { detected: false, confidence: 0, falsePositiveReason: `Text exclusion: ${excludeKeyword}` };
-      }
+    const excludeRule = this.matchRule(bodyText, CaptchaDetector.EXCLUDE_MATCH_RULES.text);
+    if (excludeRule) {
+      return this.buildExcludeResult('Text', excludeRule.rule, excludeRule.matchText);
     }
 
-    for (const keyword of CaptchaDetector.CAPTCHA_KEYWORDS.text) {
-      if (bodyText.includes(keyword)) {
-        const domCheck = await this.verifyByDOM(page);
-        if (!domCheck) {
-          logger.debug(`Keyword is common element, skipping: ${keyword}`);
-          return { detected: false, confidence: 0, falsePositiveReason: `DOM: ${keyword}` };
-        }
-
-        logger.warn(`CAPTCHA keyword detected: ${keyword}`);
+    const matchRule = this.matchRule(bodyText, CaptchaDetector.CAPTCHA_MATCH_RULES.text);
+    if (matchRule) {
+      const domConfirmed = await this.confirmRuleWithDOM(page, matchRule.rule);
+      if (!domConfirmed) {
+        logger.debug(
+          `Text rule required DOM confirmation but none was found: ${matchRule.rule.id}`,
+        );
         return {
-          detected: true,
-          type: 'unknown',
-          confidence: 75,
-          details: { keyword },
+          detected: false,
+          type: 'none',
+          confidence: matchRule.rule.confidence,
+          falsePositiveReason: `TextDOM exclusion: ${matchRule.matchText}`,
         };
       }
+
+      logger.warn(`CAPTCHA text rule detected: ${matchRule.rule.label}`);
+      return this.buildCaptchaResult({
+        confidence: matchRule.rule.confidence,
+        type: matchRule.rule.typeHint ?? 'unknown',
+        providerHint: matchRule.rule.providerHint,
+        details: {
+          keyword: matchRule.rule.label,
+          ruleId: matchRule.rule.id,
+          matchText: matchRule.matchText,
+        },
+      });
     }
 
-    return { detected: false, confidence: 0 };
+    return { detected: false, type: 'none', confidence: 0 };
   }
 
-  private async checkVendorSpecific(page: Page): Promise<CaptchaDetectionResult> {
-    const geetestCheck = await page.evaluate(() => {
-      const win = window as unknown as { initGeetest?: unknown };
-      return !!win.initGeetest || document.querySelector('.geetest_holder');
-    });
-
-    if (geetestCheck) {
-      logger.warn('Geetest CAPTCHA indicators detected');
-      return {
-        detected: true,
-        type: 'slider',
-        vendor: 'geetest',
-        confidence: 95,
-      };
-    }
-
-    const tencentCheck = await page.evaluate(() => {
-      const win = window as unknown as { TencentCaptcha?: unknown };
-      return !!win.TencentCaptcha || document.querySelector('.tcaptcha-transform');
-    });
-
-    if (tencentCheck) {
-      logger.warn('Tencent CAPTCHA indicators detected');
-      return {
-        detected: true,
-        type: 'slider',
-        vendor: 'tencent',
-        confidence: 95,
-      };
-    }
-
-    return { detected: false, confidence: 0 };
+  protected async checkVendorSpecific(_page: Page): Promise<CaptchaDetectionResult> {
+    return { detected: false, type: 'none', confidence: 0 };
   }
 
   async waitForCompletion(page: Page, timeout: number = 300000): Promise<boolean> {
@@ -330,47 +487,42 @@ export class CaptchaDetector {
     return false;
   }
 
-  private async verifyByDOM(page: Page): Promise<boolean> {
+  protected async verifyByDOM(page: Page): Promise<boolean> {
     try {
       const hasSlider = await page.evaluate(() => {
         const sliderSelectors = [
           '.captcha-slider',
-          '.geetest_slider',
-          '.tcaptcha-transform',
-          '#nc_1_wrapper',
           '.slide-verify',
+          '[class*="captcha"][class*="slider"]',
+          '[class*="verify"][class*="slider"]',
         ];
         return sliderSelectors.some((sel) => document.querySelector(sel) !== null);
       });
 
-      const hasRecaptcha = await page.evaluate(() => {
+      const hasWidget = await page.evaluate(() => {
         return (
-          !!document.querySelector('iframe[src*="recaptcha"]') ||
-          !!document.querySelector('.g-recaptcha')
+          !!document.querySelector('iframe[src*="captcha" i]') ||
+          !!document.querySelector('iframe[src*="challenge" i]') ||
+          !!document.querySelector('[data-sitekey]')
         );
       });
 
-      const hasHcaptcha = await page.evaluate(() => {
+      const hasBrowserCheck = await page.evaluate(() => {
         return (
-          !!document.querySelector('iframe[src*="hcaptcha"]') ||
-          !!document.querySelector('.h-captcha')
+          !!document.querySelector('#challenge-form') ||
+          !!document.querySelector('[class*="browser-check"]') ||
+          !!document.querySelector('[class*="security-check"]')
         );
       });
 
-      const hasCloudflare = await page.evaluate(() => {
-        return (
-          !!document.querySelector('#challenge-form') || !!document.querySelector('.cf-challenge')
-        );
-      });
-
-      return hasSlider || hasRecaptcha || hasHcaptcha || hasCloudflare;
+      return hasSlider || hasWidget || hasBrowserCheck;
     } catch (error) {
       logger.error('DOM verification failed during CAPTCHA detection', error);
       return false;
     }
   }
 
-  private async verifySliderElement(page: Page, selector: string): Promise<boolean> {
+  protected async verifySliderElement(page: Page, selector: string): Promise<boolean> {
     try {
       const excludeSelectors = CaptchaDetector.EXCLUDE_SELECTORS;
 
@@ -471,25 +623,18 @@ export class CaptchaDetector {
 
           const conditionB = hasParentCaptcha && hasSliderClass && hasDragAttribute;
 
-          const isVendorSpecific =
-            className.includes('geetest') ||
-            className.includes('nc_') ||
-            className.includes('tcaptcha') ||
-            className.includes('yidun') ||
-            id.includes('nc_1_wrapper');
-
-          const isValid = conditionA || conditionB || isVendorSpecific;
+          const isValid = conditionA || conditionB;
 
           if (!isValid) {
             console.warn(
-              `[CaptchaDetector] Slider verification rejected - captcha:${hasCaptchaKeyword}, slider:${hasSliderClass}, parent:${hasParentCaptcha}`
+              `[CaptchaDetector] Slider verification rejected - captcha:${hasCaptchaKeyword}, slider:${hasSliderClass}, parent:${hasParentCaptcha}`,
             );
           }
 
           return isValid;
         },
         selector,
-        excludeSelectors
+        excludeSelectors,
       );
 
       return result;

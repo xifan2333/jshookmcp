@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { BrowserInfo } from '@modules/browser/BrowserDiscovery';
 
 const loggerState = vi.hoisted(() => ({
   info: vi.fn(),
@@ -10,15 +11,17 @@ const loggerState = vi.hoisted(() => ({
 const chromeState = vi.hoisted(() => ({
   ctor: null as any,
   instances: [] as any[],
+  launchImpl: null as null | ((instance: any) => Promise<any>),
 }));
 
 const camoufoxState = vi.hoisted(() => ({
   ctor: null as any,
   instances: [] as any[],
+  launchImpl: null as null | ((instance: any) => Promise<any>),
 }));
 
 const discoveryState = vi.hoisted(() => ({
-  discoverBrowsers: vi.fn(async () => []),
+  discoverBrowsers: vi.fn<() => Promise<BrowserInfo[]>>(async () => []),
 }));
 
 vi.mock('@src/utils/logger', () => ({
@@ -34,9 +37,11 @@ vi.mock('@src/modules/browser/BrowserModeManager', () => {
     __launchOptions: any;
     private browser = { isConnected: vi.fn(() => true) };
     private page = { id: 'primary-browser-page' };
-    launch = vi.fn(async () => this.browser);
+    launch = vi.fn(async () =>
+      chromeState.launchImpl ? chromeState.launchImpl(this) : this.browser,
+    );
     newPage = vi.fn(async () => this.page);
-    goto = vi.fn(async (_url: string, targetPage?: unknown) => targetPage ?? this.page);
+    goto = vi.fn(async (_url: string, targetPage?: any) => targetPage ?? this.page);
     close = vi.fn(async () => {});
     getBrowser = vi.fn(() => this.browser);
 
@@ -59,10 +64,12 @@ vi.mock('@src/modules/browser/CamoufoxBrowserManager', () => {
     __config: any;
     private browser = { isConnected: vi.fn(() => true) };
     private page = { id: 'camoufox-page' };
-    launch = vi.fn(async () => this.browser);
+    launch = vi.fn(async () =>
+      camoufoxState.launchImpl ? camoufoxState.launchImpl(this) : this.browser,
+    );
     connectToServer = vi.fn(async () => this.browser);
     newPage = vi.fn(async () => this.page);
-    goto = vi.fn(async (_url: string, targetPage?: unknown) => targetPage ?? this.page);
+    goto = vi.fn(async (_url: string, targetPage?: any) => targetPage ?? this.page);
     close = vi.fn(async () => {});
     getBrowser = vi.fn(() => this.browser);
 
@@ -98,6 +105,8 @@ describe('UnifiedBrowserManager', () => {
 
     chromeState.instances.length = 0;
     camoufoxState.instances.length = 0;
+    chromeState.launchImpl = null;
+    camoufoxState.launchImpl = null;
     chromeState.ctor?.mockClear?.();
     camoufoxState.ctor?.mockClear?.();
     discoveryState.discoverBrowsers.mockReset();
@@ -157,9 +166,12 @@ describe('UnifiedBrowserManager', () => {
     const manager = new UnifiedBrowserManager({ driver: 'camoufox' });
     const page = await manager.newPage();
 
-    await manager.goto('https://example.com/path');
+    await manager.goto('https://vmoranv.github.io/jshookmcp/path');
 
-    expect(camoufoxState.instances[0]!.goto).toHaveBeenCalledWith('https://example.com/path', page);
+    expect(camoufoxState.instances[0]!.goto).toHaveBeenCalledWith(
+      'https://vmoranv.github.io/jshookmcp/path',
+      page,
+    );
   });
 
   it('finds Chrome/Edge instances with preferred debug ports', async () => {
@@ -200,5 +212,32 @@ describe('UnifiedBrowserManager', () => {
 
     expect(chromeState.instances[0]!.close).toHaveBeenCalledTimes(1);
     expect(manager.getActivePage()).toBeNull();
+  });
+
+  it('does not wait for an in-flight Chrome launch before closing', async () => {
+    let resolveLaunch!: (value: any) => void;
+    const pendingLaunch = new Promise((resolve) => {
+      resolveLaunch = resolve;
+    });
+    chromeState.launchImpl = () => pendingLaunch;
+
+    const manager = new UnifiedBrowserManager({ driver: 'chrome' });
+    const launchPromise = manager.launch();
+
+    await Promise.resolve();
+    expect(chromeState.instances).toHaveLength(1);
+
+    const closeResult = await Promise.race([
+      manager.close().then(() => 'closed'),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 50)),
+    ]);
+
+    expect(closeResult).toBe('closed');
+    expect(chromeState.instances[0]!.close).toHaveBeenCalledTimes(1);
+
+    resolveLaunch({ isConnected: vi.fn(() => true) });
+    await expect(launchPromise).resolves.toMatchObject({
+      isConnected: expect.any(Function),
+    });
   });
 });

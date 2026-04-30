@@ -2,29 +2,32 @@
  * CI audit gate: validates tool registration integrity.
  *
  * Checks:
- * 1. Expected domain count (16)
- * 2. Expected tool count (234)
- * 3. No orphan tools (defined but unregistered, or registered but undefined)
- * 4. No duplicate tool names across domains
- * 5. All registered handlers exist (bind functions are callable)
+ * 1. At least one domain is discovered
+ * 2. No orphan tools (defined but unregistered, or registered but undefined)
+ * 3. No duplicate tool names across domains
+ * 4. All registered handlers exist (bind functions are callable)
  *
- * Usage: node scripts/audit-tools.mjs
+ * Tool and domain counts are NOT hardcoded — the audit discovers them
+ * dynamically from manifests, avoiding CI breakage on every tool change.
+ *
+ * Usage: tsx scripts/audit-tools.mjs
  * Exit code 0 = pass, 1 = fail
  */
 
 import { pathToFileURL } from 'node:url';
 import { readdir, stat } from 'node:fs/promises';
-import { join, dirname } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkMetadata } from './generate-metadata.mjs';
 
-const EXPECTED_DOMAINS = 16;
-const EXPECTED_TOOLS = 234;
+process.env.JSHOOK_REGISTRY_PLATFORM ??= 'win32';
 
-const currentDir = dirname(fileURLToPath(import.meta.url));
-const projectRoot = join(currentDir, '..');
+const scriptDirUrl = new URL('.', import.meta.url);
+const projectRootUrl = new URL('../', scriptDirUrl);
+const projectRoot = fileURLToPath(projectRootUrl);
 
 // Use compiled output if available, fall back to source
-const domainsDir = join(projectRoot, 'dist', 'server', 'domains');
+const domainsDir = join(projectRoot, 'dist', 'src', 'server', 'domains');
 let useCompiled = true;
 try {
   await stat(domainsDir);
@@ -32,12 +35,11 @@ try {
   useCompiled = false;
 }
 
-const targetDir = useCompiled
-  ? domainsDir
-  : join(projectRoot, 'src', 'server', 'domains');
+const targetDir = useCompiled ? domainsDir : join(projectRoot, 'src', 'server', 'domains');
 const manifestFile = useCompiled ? 'manifest.js' : 'manifest.ts';
 
 console.log(`[audit] Scanning ${useCompiled ? 'dist' : 'src'} manifests...`);
+const metadataCheck = await checkMetadata({ quiet: true });
 
 // Discover manifests
 const entries = await readdir(targetDir, { withFileTypes: true });
@@ -73,7 +75,7 @@ const toolsByDomain = new Map();
 const duplicates = [];
 
 for (const m of manifests) {
-  const names = m.registrations.map(r => r.tool.name);
+  const names = m.registrations.map((r) => r.tool.name);
   toolsByDomain.set(m.domain, names);
   for (const name of names) {
     if (allToolNames.includes(name)) {
@@ -102,18 +104,30 @@ console.log('');
 console.log('┌─────────────────────────────────────────────┐');
 console.log('│            Tool Registration Audit           │');
 console.log('├─────────────────────┬───────────┬────────────┤');
-console.log(`│ Domains             │ ${String(domainCount).padStart(4)}      │ expect ${EXPECTED_DOMAINS}  │`);
-console.log(`│ Total tools         │ ${String(totalToolCount).padStart(4)}      │ expect ${EXPECTED_TOOLS}│`);
-console.log(`│ Unique tools        │ ${String(uniqueToolCount).padStart(4)}      │ expect ${EXPECTED_TOOLS}│`);
-console.log(`│ Duplicates          │ ${String(duplicates.length).padStart(4)}      │ expect 0  │`);
-console.log(`│ Missing handlers    │ ${String(missingHandlers).padStart(4)}      │ expect 0  │`);
-console.log(`│ Load errors         │ ${String(errors.length).padStart(4)}      │ expect 0  │`);
+console.log(
+  `│ Registry domains    │ ${String(metadataCheck.summary.domainCount).padStart(4)}      │ source      │`,
+);
+console.log(
+  `│ Registry tools      │ ${String(metadataCheck.summary.toolCount).padStart(4)}      │ source      │`,
+);
+console.log(
+  `│ Audited manifests   │ ${String(domainCount).padStart(4)}      │ ${useCompiled ? 'dist' : 'src'}        │`,
+);
+console.log(
+  `│ Manifest tools      │ ${String(totalToolCount).padStart(4)}      │ ${useCompiled ? 'dist' : 'src'}        │`,
+);
+console.log(`│ Duplicates          │ ${String(duplicates.length).padStart(4)}      │ expect 0   │`);
+console.log(`│ Missing handlers    │ ${String(missingHandlers).padStart(4)}      │ expect 0   │`);
+console.log(`│ Load errors         │ ${String(errors.length).padStart(4)}      │ expect 0   │`);
+console.log(
+  `│ Stale metadata      │ ${String(metadataCheck.mismatches.length).padStart(4)}      │ expect 0   │`,
+);
 console.log('└─────────────────────┴───────────┴────────────┘');
 console.log('');
 
 // Per-domain breakdown
 console.log('Per-domain breakdown:');
-for (const m of manifests.sort((a, b) => a.domain.localeCompare(b.domain))) {
+for (const m of manifests.toSorted((a, b) => a.domain.localeCompare(b.domain))) {
   console.log(`  ${m.domain.padEnd(16)} ${String(m.registrations.length).padStart(3)} tools`);
 }
 console.log('');
@@ -135,14 +149,22 @@ if (duplicates.length > 0) {
   console.log('');
 }
 
+if (metadataCheck.mismatches.length > 0) {
+  console.log('Stale metadata files:');
+  for (const file of metadataCheck.mismatches) {
+    console.error(`  ✗ ${file}`);
+  }
+  console.log('');
+}
+
 // Final verdict
 let pass = true;
-if (domainCount !== EXPECTED_DOMAINS) {
-  console.error(`FAIL: domain count ${domainCount} !== ${EXPECTED_DOMAINS}`);
+if (domainCount < 1) {
+  console.error(`FAIL: no domains discovered`);
   pass = false;
 }
-if (uniqueToolCount !== EXPECTED_TOOLS) {
-  console.error(`FAIL: unique tool count ${uniqueToolCount} !== ${EXPECTED_TOOLS}`);
+if (uniqueToolCount < 1) {
+  console.error(`FAIL: no tools discovered`);
   pass = false;
 }
 if (totalToolCount !== uniqueToolCount) {
@@ -155,6 +177,10 @@ if (missingHandlers > 0) {
 }
 if (errors.length > 0) {
   console.error(`FAIL: ${errors.length} manifest load errors`);
+  pass = false;
+}
+if (metadataCheck.mismatches.length > 0) {
+  console.error(`FAIL: ${metadataCheck.mismatches.length} stale metadata files`);
   pass = false;
 }
 

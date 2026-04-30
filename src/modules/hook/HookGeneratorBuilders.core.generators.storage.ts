@@ -4,7 +4,7 @@ export function generateLocalStorageHook(
   action: string,
   customCode?: string,
   _condition?: HookOptions['condition'],
-  _performance = false
+  _performance = false,
 ): string {
   return `
 (function() {
@@ -79,7 +79,7 @@ export function generateCookieHook(
   action: string,
   customCode?: string,
   _condition?: HookOptions['condition'],
-  _performance = false
+  _performance = false,
 ): string {
   return `
 (function() {
@@ -143,4 +143,3 @@ console.log('[Cookie Hook] Successfully hooked document.cookie');
 export function getInjectionInstructions(type: HookOptions['type']): string {
   return `This hook script monitors ${type} operations. Inject it into the target page via page_evaluate or console_execute to activate.`;
 }
-

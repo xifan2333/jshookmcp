@@ -41,7 +41,7 @@ const PATTERNS: RedactionPattern[] = [
   },
   {
     name: 'api_key_generic',
-    pattern: /(?:api[_-]?key|apikey|access[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_\-]{16,}["']?/gi,
+    pattern: /(?:api[_-]?key|apikey|access[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9_-]{16,}["']?/gi,
     replacement: '[REDACTED_API_KEY]',
     levels: ['standard', 'strict'],
   },
@@ -82,7 +82,7 @@ export class RedactionService {
   private activePatterns: RedactionPattern[];
 
   constructor(level?: RedactionLevel) {
-    this.level = level ?? (process.env.jshook_REDACTION_LEVEL as RedactionLevel) ?? 'standard';
+    this.level = level ?? (process.env.JSHOOK_REDACTION_LEVEL as RedactionLevel) ?? 'standard';
     this.activePatterns = PATTERNS.filter((p) => p.levels.includes(this.level));
   }
 
@@ -121,7 +121,9 @@ export class RedactionService {
   setLevel(level: RedactionLevel): void {
     this.level = level;
     this.activePatterns = PATTERNS.filter((p) => p.levels.includes(level));
-    logger.info(`[RedactionService] Level set to: ${level} (${this.activePatterns.length} patterns active)`);
+    logger.info(
+      `[RedactionService] Level set to: ${level} (${this.activePatterns.length} patterns active)`,
+    );
   }
 
   /**

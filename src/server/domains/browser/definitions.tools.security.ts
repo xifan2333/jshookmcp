@@ -1,230 +1,96 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { tool } from '@server/registry/tool-builder';
 
 export const browserSecurityStateTools: Tool[] = [
-  {
-    name: 'captcha_detect',
-    description: `Detect CAPTCHA on the current page using AI vision analysis.
-
-Detection process:
-1. Takes a screenshot and analyzes it with AI (Vision LLM)
-2. Applies rule-based detection as fallback if AI unavailable
-3. Returns detection result with confidence score
-
-Supported CAPTCHA types:
-- Slider CAPTCHA: drag-to-verify style challenges
-- Image CAPTCHA: select-images challenges
-- reCAPTCHA / hCaptcha
-- Cloudflare Challenge
-- Custom CAPTCHA implementations
-
-Response fields:
-- detected: whether CAPTCHA was found
-- type: CAPTCHA type identifier
-- vendor: vendor name if identified
-- confidence: detection confidence (0-100)
-- reasoning: AI analysis explanation
-- screenshot: base64 screenshot (if MCP cannot view images, use external AI)
-- suggestions: recommended next steps
-
-Note:
-When the MCP LLM cannot access Vision API directly, the screenshot is provided as base64.
-Use an external AI (GPT-4o, Claude 3) to analyze the screenshot.`,
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'captcha_wait',
-    description: `Wait for the user to manually solve a CAPTCHA.
-
-Steps:
-1. CAPTCHA is detected on the page
-2. Browser switches to headed (visible) mode
-3. User solves the CAPTCHA manually
-4. Script resumes automatically after detection
-
-Timeout: default 300000ms (5 minutes)`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        timeout: {
-          type: 'number',
-          description: 'Timeout in milliseconds (default: 300000 = 5 minutes)',
-          default: 300000,
-        },
-      },
-    },
-  },
-  {
-    name: 'captcha_config',
-    description: `Configure CAPTCHA detection behavior.
-
-Parameters:
-- autoDetectCaptcha: auto-detect CAPTCHA after page_navigate (default: true)
-- autoSwitchHeadless: auto-switch to headed mode when CAPTCHA detected (default: true)
-- captchaTimeout: timeout for waiting user to solve CAPTCHA in ms (default: 300000)`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        autoDetectCaptcha: {
-          type: 'boolean',
-          description: 'Whether to automatically detect CAPTCHA after navigation',
-        },
-        autoSwitchHeadless: {
-          type: 'boolean',
-          description: 'Whether to automatically switch to headed mode when CAPTCHA detected',
-        },
-        captchaTimeout: {
-          type: 'number',
-          description: 'Timeout for waiting user to complete CAPTCHA (milliseconds)',
-        },
-      },
-    },
-  },
-
-  {
-    name: 'stealth_inject',
-    description: `Inject modern stealth scripts to bypass bot detection.
-
-Anti-detection patches:
-1. Hide navigator.webdriver flag
-2. Inject window.chrome object
-3. Restore navigator.plugins
-4. Fix Permissions API behavior
-5. Patch Canvas fingerprinting
-6. Patch WebGL fingerprinting
-7. Restore hardware concurrency
-8. Fix Battery API responses
-9. Fix MediaDevices enumeration
-10. Fix Notification API
-
-Compatible with undetected-chromedriver, puppeteer-extra-plugin-stealth, playwright-stealth.
-Call after browser_launch for best results.`,
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'stealth_set_user_agent',
-    description: `Set a realistic User-Agent and browser fingerprint for the target platform.
-
-Updates navigator.userAgent, navigator.platform, navigator.vendor,
-navigator.hardwareConcurrency, and navigator.deviceMemory consistently
-to avoid fingerprint inconsistencies.`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        platform: {
-          type: 'string',
-          description: 'Target platform',
-          enum: ['windows', 'mac', 'linux'],
-          default: 'windows',
-        },
-      },
-    },
-  },
-
-  {
-    name: 'browser_list_tabs',
-    description: `List all open tabs/pages in the connected browser.
-
-Use this after browser_attach to see all available pages/tabs.
-Returns index, URL, and title for each tab.
-
-Workflow:
-1. browser_attach(browserURL="http://127.0.0.1:9222")
-2. browser_list_tabs() -> see all tabs with their indexes
-3. browser_select_tab(index=N) -> switch to desired tab
-
-Can also connect and list in one call:
-browser_list_tabs(browserURL="http://127.0.0.1:9222")`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        browserURL: {
-          type: 'string',
-          description: 'Optional: connect to this browser URL before listing (e.g. http://127.0.0.1:9222)',
-        },
-      },
-    },
-  },
-  {
-    name: 'browser_select_tab',
-    description: `Switch the active tab/page by index or URL/title pattern.
-
-After browser_list_tabs, use this to activate a specific tab.
-All subsequent page_* tools will operate on the selected tab.
-
-Examples:
-- browser_select_tab(index=0) -> first tab
-- browser_select_tab(urlPattern="qwen") -> tab whose URL contains "qwen"
-- browser_select_tab(titlePattern="Mini Program") -> tab whose title contains "Mini Program"`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        index: {
-          type: 'number',
-          description: 'Tab index from browser_list_tabs (0-based)',
-        },
-        urlPattern: {
-          type: 'string',
-          description: 'Substring to match against tab URLs',
-        },
-        titlePattern: {
-          type: 'string',
-          description: 'Substring to match against tab titles',
-        },
-      },
-    },
-  },
-  // Reclassified analysis helpers
-  {
-    name: 'framework_state_extract',
-    description: 'Extract React/Vue component state from the live page. Useful for debugging frontend applications and finding hidden state.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        framework: {
-          type: 'string',
-          description: 'Framework to target. auto = detect automatically.',
-          enum: ['auto', 'react', 'vue2', 'vue3'],
-          default: 'auto',
-        },
-        selector: {
-          type: 'string',
-          description: 'CSS selector of root element to inspect (default: #root, #app, [data-reactroot], body)',
-        },
-        maxDepth: {
-          type: 'number',
-          description: 'Maximum component tree depth to traverse',
-          default: 5,
-        },
-      },
-    },
-  },
-  {
-    name: 'indexeddb_dump',
-    description: 'Dump all IndexedDB databases and their contents. Useful for analyzing PWA data, stored tokens, or offline application state.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        database: {
-          type: 'string',
-          description: 'Specific database name to dump (default: all databases)',
-        },
-        store: {
-          type: 'string',
-          description: 'Specific object store to dump (default: all stores)',
-        },
-        maxRecords: {
-          type: 'number',
-          description: 'Maximum records per store to return',
-          default: 100,
-        },
-      },
-    },
-  },
-
+  tool('captcha_detect', (t) => t.desc('Detect CAPTCHA on the page.').query()),
+  tool('captcha_wait', (t) =>
+    t
+      .desc('Wait for manual CAPTCHA solve.')
+      .number('timeout', 'Timeout in ms', { default: 300000 })
+      .query()
+      .openWorld(),
+  ),
+  tool('captcha_config', (t) =>
+    t
+      .desc('Configure CAPTCHA detection and auto-handling.')
+      .boolean('autoDetectCaptcha', 'Auto-detect after navigation')
+      .boolean('autoSwitchHeadless', 'Switch to headed on detection')
+      .number('captchaTimeout', 'Wait timeout in ms')
+      .idempotent(),
+  ),
+  tool('stealth_inject', (t) => t.desc('Inject stealth scripts.').idempotent()),
+  tool('stealth_set_user_agent', (t) =>
+    t
+      .desc('Set User-Agent and fingerprint.')
+      .enum('platform', ['windows', 'mac', 'linux'], 'Platform', { default: 'windows' })
+      .idempotent(),
+  ),
+  tool('stealth_configure_jitter', (t) =>
+    t
+      .desc('Configure CDP timing jitter.')
+      .boolean('enabled', 'Enable', { default: true })
+      .number('minDelayMs', 'Min delay ms', { default: 20 })
+      .number('maxDelayMs', 'Max delay ms', { default: 80 })
+      .boolean('burstMode', 'Skip jitter for time-critical ops', { default: false })
+      .idempotent(),
+  ),
+  tool('stealth_generate_fingerprint', (t) =>
+    t
+      .desc('Generate a browser fingerprint.')
+      .enum('os', ['windows', 'macos', 'linux'], 'Target OS')
+      .enum('browser', ['chrome', 'firefox'], 'Target browser', { default: 'chrome' })
+      .string('locale', 'Locale', { default: 'en-US' }),
+  ),
+  tool('stealth_verify', (t) => t.desc('Run anti-detection checks.').query()),
+  tool('browser_list_tabs', (t) =>
+    t
+      .desc('List open tabs.')
+      .string('browserURL', 'Browser URL')
+      .string('wsEndpoint', 'WebSocket endpoint')
+      .boolean('autoConnect', 'Auto-detect Chrome debug WebSocket', { default: false })
+      .enum('channel', ['stable', 'beta', 'dev', 'canary'], 'Chrome channel', {
+        default: 'stable',
+      })
+      .string('userDataDir', 'Chrome profile directory')
+      .query()
+      .openWorld(),
+  ),
+  tool('browser_select_tab', (t) =>
+    t
+      .desc('Switch active tab.')
+      .number('index', 'Tab index')
+      .string('urlPattern', 'URL substring match')
+      .string('titlePattern', 'Title substring match')
+      .idempotent(),
+  ),
+  tool('framework_state_extract', (t) =>
+    t
+      .desc('Extract framework component state.')
+      .enum(
+        'framework',
+        ['auto', 'react', 'vue2', 'vue3', 'svelte', 'solid', 'preact'],
+        'Framework',
+        { default: 'auto' },
+      )
+      .string('selector', 'Root element CSS selector')
+      .number('maxDepth', 'Max traversal depth', { default: 5 })
+      .query()
+      .openWorld(),
+  ),
+  tool('indexeddb_dump', (t) =>
+    t
+      .desc('Dump IndexedDB contents.')
+      .string('database', 'Database name')
+      .string('store', 'Object store name')
+      .number('maxRecords', 'Max records per store', { default: 100 })
+      .query(),
+  ),
+  tool('camoufox_geolocation', (t) =>
+    t
+      .desc('Get geolocation for a locale.')
+      .string('locale', 'Locale string')
+      .string('proxy', 'Proxy URL for IP lookup')
+      .required('locale')
+      .query(),
+  ),
 ];

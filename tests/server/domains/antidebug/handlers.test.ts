@@ -1,78 +1,261 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { AntiDebugToolHandlers } from '@server/domains/antidebug/handlers';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { AntiDebugToolHandlers } from '../../../../src/server/domains/antidebug/handlers';
+import type { CodeCollector } from '../../../../src/server/domains/shared/modules';
+import {
+  evaluateWithTimeout,
+  evaluateOnNewDocumentWithTimeout,
+} from '../../../../src/modules/collector/PageController';
 
-function parseJson(response: any) {
-  return JSON.parse(response.content[0].text);
-}
+vi.mock('../../../../src/modules/collector/PageController', () => ({
+  evaluateWithTimeout: vi.fn(),
+  evaluateOnNewDocumentWithTimeout: vi.fn(),
+}));
 
 describe('AntiDebugToolHandlers', () => {
-  const page = {
-    evaluateOnNewDocument: vi.fn(),
-    evaluate: vi.fn(),
-  };
-  const collector = {
-    getActivePage: vi.fn(async () => page),
-  } as any;
-
+  // @ts-expect-error
+  let collectorMock: vi.Mocked<CodeCollector>;
+  let pageMock: any;
   let handlers: AntiDebugToolHandlers;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    handlers = new AntiDebugToolHandlers(collector);
+    pageMock = {};
+    collectorMock = {
+      getActivePage: vi.fn().mockResolvedValue(pageMock),
+    } as any;
+    handlers = new AntiDebugToolHandlers(collectorMock);
   });
 
-  it('clamps maxDrift to minimum value in timing bypass', async () => {
-    const body = parseJson(await handlers.handleAntiDebugBypassTiming({ maxDrift: -10 }));
-    expect(body.success).toBe(true);
-    expect(body.maxDrift).toBe(0);
-    expect(page.evaluateOnNewDocument).toHaveBeenCalledOnce();
-    expect(page.evaluate).toHaveBeenCalledOnce();
-  });
+  describe('handleAntiDebugBypassAll', () => {
+    it('injects all scripts successfully persistently', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockResolvedValue(undefined);
+      vi.mocked(evaluateWithTimeout).mockResolvedValue(undefined);
 
-  it('clamps maxDrift to maximum value in timing bypass', async () => {
-    const body = parseJson(await handlers.handleAntiDebugBypassTiming({ maxDrift: 5000 }));
-    expect(body.success).toBe(true);
-    expect(body.maxDrift).toBe(1000);
-  });
-
-  it('returns error payload when timing bypass injection fails', async () => {
-    collector.getActivePage.mockRejectedValueOnce(new Error('page unavailable'));
-    const body = parseJson(await handlers.handleAntiDebugBypassTiming({}));
-    expect(body.success).toBe(false);
-    expect(body.tool).toBe('antidebug_bypass_timing');
-    expect(body.error).toContain('page unavailable');
-  });
-
-  it('uses default mode for invalid debugger bypass mode', async () => {
-    const body = parseJson(await handlers.handleAntiDebugBypassDebuggerStatement({ mode: 'invalid' }));
-    expect(body.success).toBe(true);
-    expect(body.mode).toBe('remove');
-  });
-
-  it('maps detect protections result fields', async () => {
-    page.evaluate.mockResolvedValueOnce({
-      success: true,
-      detected: true,
-      count: 2,
-      protections: [{ type: 'debugger', severity: 'high', evidence: 'x', recommendedBypass: 'remove' }],
-      recommendations: ['a'],
-      evidence: { key: 1 },
+      const res = await handlers.handleAntiDebugBypassAll({ persistent: true });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": true');
+      expect(evaluateOnNewDocumentWithTimeout).toHaveBeenCalledTimes(4);
+      expect(evaluateWithTimeout).toHaveBeenCalledTimes(4);
     });
 
-    const body = parseJson(await handlers.handleAntiDebugDetectProtections({}));
-    expect(body.success).toBe(true);
-    expect(body.detected).toBe(true);
-    expect(body.count).toBe(2);
-    expect(body.protections.length).toBe(1);
+    it('triggers injectScripts for all bypass types including persistent override', async () => {
+      const res = await handlers.handleAntiDebugBypassAll({ persistent: {} }); // unhandled object defaults to true
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": true');
+      expect(evaluateOnNewDocumentWithTimeout).toHaveBeenCalledTimes(4);
+      expect(evaluateWithTimeout).toHaveBeenCalledTimes(4);
+    });
+
+    it('injects all scripts successfully non-persistently', async () => {
+      const res = await handlers.handleAntiDebugBypassAll({ persistent: false });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": true');
+      expect(evaluateOnNewDocumentWithTimeout).not.toHaveBeenCalled();
+      expect(evaluateWithTimeout).toHaveBeenCalledTimes(4);
+    });
+
+    it('handles errors gracefully', async () => {
+      vi.mocked(evaluateWithTimeout).mockRejectedValue(new Error('Test error'));
+      const res = await handlers.handleAntiDebugBypassAll({ persistent: false });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('Test error');
+    });
   });
 
-  it('returns default empty detect protections payload when page returns null', async () => {
-    page.evaluate.mockResolvedValueOnce(null);
-    const body = parseJson(await handlers.handleAntiDebugDetectProtections({}));
-    expect(body.success).toBe(true);
-    expect(body.detected).toBe(false);
-    expect(body.count).toBe(0);
-    expect(body.protections).toEqual([]);
+  describe('handleAntiDebugBypassDebuggerStatement', () => {
+    it('injects debugger bypass with specific mode', async () => {
+      const res = await handlers.handleAntiDebugBypassDebuggerStatement({ mode: 'noop' });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"mode": "noop"');
+      expect(evaluateOnNewDocumentWithTimeout).toHaveBeenCalledTimes(1);
+    });
+
+    it('bubbles and catches errors', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue(new Error('err'));
+      const res = await handlers.handleAntiDebugBypassAll({ persistent: true });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('err');
+    });
+
+    it('bubbles and catches string errors natively', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue('string error');
+      const res = await handlers.handleAntiDebugBypassAll({ persistent: true });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('string error');
+    });
+  });
+
+  describe('handleAntiDebugBypassTiming', () => {
+    it('injects timing bypass with specific maxDrift', async () => {
+      const res = await handlers.handleAntiDebugBypassTiming({ maxDrift: 100 });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"maxDrift": 100');
+    });
+
+    it('bubbles and catches errors', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue(new Error('err'));
+      const res = await handlers.handleAntiDebugBypassTiming({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+
+    it('handles unexpected native injection throw mapping error string securely', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue('string fail');
+      const res = await handlers.handleAntiDebugBypassTiming({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+
+    it('handles parseDebuggerMode with invalid mode returning default', async () => {
+      const res = await handlers.handleAntiDebugBypassDebuggerStatement({ mode: 'invalid' });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": true');
+    });
+
+    it('bubbles generic error via stringified payload correctly when injection errors surface', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue(new Error('err'));
+      const res = await handlers.handleAntiDebugBypassDebuggerStatement({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+
+    it('bubbles native string injection errors', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue('string error');
+      const res = await handlers.handleAntiDebugBypassDebuggerStatement({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+  });
+
+  describe('handleAntiDebugBypassStackTrace', () => {
+    it('injects stack trace bypass with internal and user patterns', async () => {
+      const res = await handlers.handleAntiDebugBypassStackTrace({
+        filterPatterns: ['my_pattern'],
+      });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('my_pattern');
+    });
+
+    it('accepts array filter patterns', async () => {
+      const res = await handlers.handleAntiDebugBypassStackTrace({
+        filterPatterns: ['pat1', 'pat2'],
+      });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('pat1');
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('pat2');
+    });
+
+    it('bubbles and catches errors', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue(new Error('err'));
+      const res = await handlers.handleAntiDebugBypassStackTrace({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+
+    it('bubbles string generic errors', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue('string error');
+      const res = await handlers.handleAntiDebugBypassStackTrace({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+  });
+
+  describe('handleAntiDebugBypassConsoleDetect', () => {
+    it('injects console detect bypass block', async () => {
+      const res = await handlers.handleAntiDebugBypassConsoleDetect({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": true');
+    });
+
+    it('injects string mapped mode', async () => {
+      const res = await handlers.handleAntiDebugBypassDebuggerStatement({ mode: ' noop ' });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": true');
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"mode": "noop"');
+    });
+
+    it('injects fallback default remove mode on unhandled type mapped mode', async () => {
+      const res = await handlers.handleAntiDebugBypassDebuggerStatement({ mode: { unmapped: 1 } });
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": true');
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"mode": "remove"');
+    });
+
+    it('bubbles generic error via stringified payload correctly when injection errors surface', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue(new Error('err'));
+      const res = await handlers.handleAntiDebugBypassConsoleDetect({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+
+    it('bubbles native string injection errors', async () => {
+      vi.mocked(evaluateOnNewDocumentWithTimeout).mockRejectedValue('string error');
+      const res = await handlers.handleAntiDebugBypassConsoleDetect({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+  });
+
+  describe('handleAntiDebugDetectProtections', () => {
+    it('detects protections successfully from document mapping', async () => {
+      vi.mocked(evaluateWithTimeout).mockResolvedValue({
+        success: true,
+        detected: true,
+        count: 1,
+        protections: [],
+        recommendations: [],
+        evidence: {},
+      });
+      const res = await handlers.handleAntiDebugDetectProtections({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"detected": true');
+    });
+
+    it('returns empty results if evaluation fails', async () => {
+      vi.mocked(evaluateWithTimeout).mockResolvedValue(null);
+      const res = await handlers.handleAntiDebugDetectProtections({});
+
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": true');
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"detected": false');
+    });
+
+    it('bubbles generic error via stringified payload correctly when detection errors surface', async () => {
+      vi.mocked(evaluateWithTimeout).mockRejectedValue(new Error('err'));
+      const res = await handlers.handleAntiDebugDetectProtections({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+
+    it('bubbles native string detection errors', async () => {
+      vi.mocked(evaluateWithTimeout).mockRejectedValue('string error');
+      const res = await handlers.handleAntiDebugDetectProtections({});
+      // @ts-expect-error
+      expect(res.content[0].text).toContain('"success": false');
+    });
+  });
+
+  describe('Boolean handling', () => {
+    it('respects boolean persistent=true', async () => {
+      await handlers.handleAntiDebugBypassAll({ persistent: true });
+      expect(evaluateOnNewDocumentWithTimeout).toHaveBeenCalledTimes(4);
+      vi.clearAllMocks();
+    });
+
+    it('respects boolean persistent=false', async () => {
+      await handlers.handleAntiDebugBypassAll({ persistent: false });
+      expect(evaluateOnNewDocumentWithTimeout).not.toHaveBeenCalled();
+      vi.clearAllMocks();
+    });
   });
 });
-

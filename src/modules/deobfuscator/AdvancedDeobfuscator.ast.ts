@@ -17,7 +17,10 @@ export function derotateStringArray(code: string): string {
 
     traverse(ast, {
       CallExpression(path) {
-        if (!t.isFunctionExpression(path.node.callee) && !t.isArrowFunctionExpression(path.node.callee)) {
+        if (
+          !t.isFunctionExpression(path.node.callee) &&
+          !t.isArrowFunctionExpression(path.node.callee)
+        ) {
           return;
         }
 
@@ -244,7 +247,7 @@ export function decodeStrings(code: string): string {
           t.isIdentifier(path.node.callee.property, { name: 'fromCharCode' })
         ) {
           const numericArgs = path.node.arguments.filter((arg): arg is t.NumericLiteral =>
-            t.isNumericLiteral(arg)
+            t.isNumericLiteral(arg),
           );
 
           if (numericArgs.length === path.node.arguments.length) {
@@ -408,7 +411,9 @@ export function estimateCodeComplexity(code: string): number {
 
     return complexity;
   } catch (err) {
-    logger.debug(`[AST] Complexity calculation failed, using fallback: ${err instanceof Error ? err.message : String(err)}`);
+    logger.debug(
+      `[AST] Complexity calculation failed, using fallback: ${err instanceof Error ? err.message : String(err)}`,
+    );
     return 100;
   }
 }

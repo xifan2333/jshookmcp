@@ -1,5 +1,6 @@
 import type { CDPSession } from 'rebrowser-puppeteer-core';
 import type { CodeCollector } from '@modules/collector/CodeCollector';
+import { setImmediate as waitForImmediate } from 'node:timers/promises';
 import { logger } from '@utils/logger';
 import {
   extractFunctionTreeCore,
@@ -43,6 +44,9 @@ interface DebuggerScriptParsedEvent {
 }
 
 export class ScriptManager {
+  private static readonly SOURCE_LOAD_BATCH_SIZE = 8;
+  private static readonly SEARCH_LINE_YIELD_INTERVAL = 250;
+  private static readonly SEARCH_SCRIPT_YIELD_INTERVAL = 10;
   private cdpSession: CDPSession | null = null;
   private scripts: Map<string, ScriptInfo> = new Map();
   private scriptsByUrl: Map<string, ScriptInfo[]> = new Map();
@@ -76,8 +80,6 @@ export class ScriptManager {
     const page = await this.collector.getActivePage();
     this.cdpSession = await page.createCDPSession();
 
-    await this.cdpSession.send('Debugger.enable');
-
     this.cdpSession.on('Debugger.scriptParsed', (params: DebuggerScriptParsedEvent) => {
       const scriptInfo: ScriptInfo = {
         scriptId: params.scriptId,
@@ -101,8 +103,31 @@ export class ScriptManager {
       logger.debug(`Script parsed: ${params.url || 'inline'} (${params.scriptId})`);
     });
 
+    await this.cdpSession.send('Debugger.enable');
+
     this.initialized = true;
     logger.info('ScriptManager initialized');
+  }
+
+  private async loadScriptSourceInternal(script: ScriptInfo): Promise<boolean> {
+    if (script.source) {
+      return true;
+    }
+
+    try {
+      const { scriptSource } = await this.cdpSession!.send('Debugger.getScriptSource', {
+        scriptId: script.scriptId,
+      });
+      script.source = scriptSource;
+      script.sourceLength = scriptSource.length;
+
+      this.buildKeywordIndex(script.scriptId, script.url, scriptSource);
+      this.chunkScript(script.scriptId, scriptSource);
+      return true;
+    } catch (error) {
+      logger.warn(`Failed to get source for script ${script.scriptId}:`, error);
+      return false;
+    }
   }
 
   async enable(): Promise<void> {
@@ -118,7 +143,7 @@ export class ScriptManager {
 
     if (scripts.length > maxScripts) {
       logger.warn(
-        `Found ${scripts.length} scripts, limiting to ${maxScripts}. Increase maxScripts parameter if needed.`
+        `Found ${scripts.length} scripts, limiting to ${maxScripts}. Increase maxScripts parameter if needed.`,
       );
     }
 
@@ -126,33 +151,47 @@ export class ScriptManager {
 
     if (includeSource) {
       logger.warn(
-        `Loading source code for ${limitedScripts.length} scripts. This may use significant memory.`
+        `Loading source code for ${limitedScripts.length} scripts. This may use significant memory.`,
       );
 
       let loadedCount = 0;
       let failedCount = 0;
+      const missingScripts = limitedScripts.filter((script) => !script.source);
 
-      for (const script of limitedScripts) {
-        if (!script.source) {
-          try {
-            const { scriptSource } = await this.cdpSession!.send('Debugger.getScriptSource', {
-              scriptId: script.scriptId,
-            });
-            script.source = scriptSource;
-            loadedCount++;
-
-            if (loadedCount % 10 === 0) {
-              logger.debug(`Loaded ${loadedCount}/${limitedScripts.length} scripts...`);
+      for (
+        let batchStart = 0;
+        batchStart < missingScripts.length;
+        batchStart += ScriptManager.SOURCE_LOAD_BATCH_SIZE
+      ) {
+        const batch = missingScripts.slice(
+          batchStart,
+          batchStart + ScriptManager.SOURCE_LOAD_BATCH_SIZE,
+        );
+        const settled = await Promise.allSettled(
+          batch.map(async (script) => {
+            const loaded = await this.loadScriptSourceInternal(script);
+            if (loaded) {
+              loadedCount++;
+              if (loadedCount % 10 === 0) {
+                logger.debug(`Loaded ${loadedCount}/${limitedScripts.length} scripts...`);
+              }
+            } else {
+              failedCount++;
             }
-          } catch (error) {
-            logger.warn(`Failed to get source for script ${script.scriptId}:`, error);
+          }),
+        );
+
+        for (const result of settled) {
+          if (result.status === 'rejected') {
             failedCount++;
           }
         }
+
+        await waitForImmediate();
       }
 
       logger.info(
-        `getAllScripts: ${limitedScripts.length} scripts (loaded: ${loadedCount}, failed: ${failedCount})`
+        `getAllScripts: ${limitedScripts.length} scripts (loaded: ${loadedCount}, failed: ${failedCount})`,
       );
     } else {
       logger.info(`getAllScripts: ${limitedScripts.length} scripts (source not included)`);
@@ -192,23 +231,15 @@ export class ScriptManager {
     }
 
     if (!targetScript.source) {
-      try {
-        const { scriptSource } = await this.cdpSession!.send('Debugger.getScriptSource', {
-          scriptId: targetScript.scriptId,
-        });
-        targetScript.source = scriptSource;
-        targetScript.sourceLength = scriptSource.length;
-
-        this.buildKeywordIndex(targetScript.scriptId, targetScript.url, scriptSource);
-        this.chunkScript(targetScript.scriptId, scriptSource);
-      } catch (error) {
-        logger.error(`Failed to get script source for ${targetScript.scriptId}:`, error);
+      const loaded = await this.loadScriptSourceInternal(targetScript);
+      if (!loaded) {
+        logger.error(`Failed to get script source for ${targetScript.scriptId}`);
         return null;
       }
     }
 
     logger.info(
-      `getScriptSource: ${targetScript.url || 'inline'} (${targetScript.sourceLength} bytes)`
+      `getScriptSource: ${targetScript.url || 'inline'} (${targetScript.sourceLength} bytes)`,
     );
     return targetScript;
   }
@@ -243,7 +274,7 @@ export class ScriptManager {
       caseSensitive?: boolean;
       contextLines?: number;
       maxMatches?: number;
-    } = {}
+    } = {},
   ): Promise<{
     keyword: string;
     totalMatches: number;
@@ -277,7 +308,7 @@ export class ScriptManager {
 
     const scripts = await this.getAllScripts(true, 500);
 
-    for (const script of scripts) {
+    for (const [scriptIndex, script] of scripts.entries()) {
       if (!script.source) continue;
       if (matches.length >= maxMatches) break;
 
@@ -295,7 +326,18 @@ export class ScriptManager {
           const startLine = Math.max(0, i - contextLines);
           const endLine = Math.min(lines.length - 1, i + contextLines);
           const contextArray = lines.slice(startLine, endLine + 1);
-          const context = contextArray.join('\n');
+          let context = contextArray.join('\n');
+
+          if (context.length > 2000) {
+            const matchIndex = match.index || 0;
+            // On a huge single-line bundle, extract a safe window around the match
+            const snippetStart = Math.max(0, matchIndex - 100);
+            const snippetEnd = Math.min(line.length, matchIndex + 100);
+            context =
+              (snippetStart > 0 ? '...' : '') +
+              line.substring(snippetStart, snippetEnd) +
+              (snippetEnd < line.length ? '...' : '');
+          }
 
           matches.push({
             scriptId: script.scriptId,
@@ -306,6 +348,14 @@ export class ScriptManager {
             context,
           });
         }
+
+        if ((i + 1) % ScriptManager.SEARCH_LINE_YIELD_INTERVAL === 0) {
+          await waitForImmediate();
+        }
+      }
+
+      if ((scriptIndex + 1) % ScriptManager.SEARCH_SCRIPT_YIELD_INTERVAL === 0) {
+        await waitForImmediate();
       }
     }
 
@@ -325,7 +375,7 @@ export class ScriptManager {
       maxDepth?: number;
       maxSize?: number;
       includeComments?: boolean;
-    } = {}
+    } = {},
   ): Promise<ExtractFunctionTreeResult> {
     return extractFunctionTreeCore(this, scriptId, functionName, options);
   }
@@ -391,7 +441,17 @@ export class ScriptManager {
 
         const startLine = Math.max(0, i - 3);
         const endLine = Math.min(lines.length - 1, i + 3);
-        const context = lines.slice(startLine, endLine + 1).join('\n');
+        let context = lines.slice(startLine, endLine + 1).join('\n');
+
+        if (context.length > 1000) {
+          const matchIndex = match.index || 0;
+          const snippetStart = Math.max(0, matchIndex - 50);
+          const snippetEnd = Math.min(line.length, matchIndex + 50);
+          context =
+            (snippetStart > 0 ? '...' : '') +
+            line.substring(snippetStart, snippetEnd) +
+            (snippetEnd < line.length ? '...' : '');
+        }
 
         const entry: KeywordIndexEntry = {
           scriptId,
@@ -448,7 +508,7 @@ export class ScriptManager {
       caseSensitive?: boolean;
       contextLines?: number;
       maxMatches?: number;
-    } = {}
+    } = {},
   ): Promise<{
     keyword: string;
     totalMatches: number;

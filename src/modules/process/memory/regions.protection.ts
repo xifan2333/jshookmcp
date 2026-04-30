@@ -1,5 +1,18 @@
+import { promises as fsAsync } from 'fs';
 import { logger } from '@utils/logger';
-import { execAsync, executePowerShellScript, type MemoryProtectionInfo, type Platform } from '@modules/process/memory/types';
+import {
+  execAsync,
+  executePowerShellScript,
+  type MemoryProtectionInfo,
+  type Platform,
+} from '@modules/process/memory/types';
+import { nativeMemoryManager } from '@native/NativeMemoryManager';
+import { isKoffiAvailable } from '@native/NativeMemoryManager.utils';
+import {
+  MEMORY_PROTECTION_QUERY_TIMEOUT_MS,
+  MEMORY_PROTECTION_PWSH_TIMEOUT_MS,
+} from '@src/constants';
+import { parseProcMaps, formatLinuxProtection } from './linux/mapsParser';
 
 function buildProtectionCheckScript(pid: number, address: number): string {
   return `
@@ -114,24 +127,84 @@ try {
 export async function checkMemoryProtection(
   platform: Platform,
   pid: number,
-  address: string
+  address: string,
 ): Promise<MemoryProtectionInfo> {
-  if (platform !== 'win32' && platform !== 'darwin') {
-    return { success: false, error: 'Memory protection check currently only implemented for Windows and macOS' };
+  // Parse address once for all platforms
+  const addrNum = BigInt(address.startsWith('0x') ? address : `0x${address}`);
+
+  // Linux: synchronous /proc/pid/maps read
+  if (platform === 'linux') {
+    try {
+      const mapsContent = await fsAsync.readFile(`/proc/${pid}/maps`, 'utf-8');
+      const regions = parseProcMaps(mapsContent);
+      const region = regions.find((r) => addrNum >= r.start && addrNum < r.end);
+      if (!region) {
+        return { success: false, error: `Address ${address} not found in any memory region` };
+      }
+      return {
+        success: true,
+        protection: formatLinuxProtection(region.permissions),
+        isReadable: region.permissions.read,
+        isWritable: region.permissions.write,
+        isExecutable: region.permissions.exec,
+        regionStart: `0x${region.start.toString(16)}`,
+        regionSize: Number(region.end - region.start),
+      };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   if (platform === 'darwin') {
+    // ── Native fast-path: mach_vm_region (no subprocess) ──
     try {
-      const addrNum = parseInt(address, 16);
-      if (isNaN(addrNum)) return { success: false, error: 'Invalid address format' };
-      const { stdout } = await execAsync(`vmmap -v ${pid}`, { timeout: 15000, maxBuffer: 1024 * 1024 * 5 });
+      const { createPlatformProvider } = await import('@native/platform/factory.js');
+      const provider = createPlatformProvider();
+      const avail = await provider.checkAvailability();
+      if (avail.available) {
+        const handle = provider.openProcess(pid, false);
+        try {
+          const region = provider.queryRegion(handle, addrNum);
+          if (region) {
+            const protStr = [
+              region.isReadable ? 'r' : '-',
+              region.isWritable ? 'w' : '-',
+              region.isExecutable ? 'x' : '-',
+            ].join('');
+            return {
+              success: true,
+              protection: protStr,
+              isReadable: region.isReadable,
+              isWritable: region.isWritable,
+              isExecutable: region.isExecutable,
+              regionStart: `0x${region.baseAddress.toString(16)}`,
+              regionSize: region.size,
+            };
+          }
+          return { success: false, error: `Address ${address} not found in any memory region` };
+        } finally {
+          provider.closeProcess(handle);
+        }
+      }
+    } catch {
+      // Fall through to vmmap fallback
+    }
+
+    // ── Fallback: vmmap subprocess ──
+    try {
+      const darwinAddr = parseInt(address, 16);
+      if (isNaN(darwinAddr)) return { success: false, error: 'Invalid address format' };
+      const { stdout } = await execAsync(`vmmap -v ${pid}`, {
+        timeout: MEMORY_PROTECTION_QUERY_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024 * 5,
+      });
       const regionRe = /^(\S[^\t]*?)\s{2,}([0-9a-f]+)-([0-9a-f]+)\s+\[.*?\]\s+([a-z-]+)\/([a-z-]+)/;
       for (const line of stdout.split('\n')) {
         const m = line.match(regionRe);
         if (!m) continue;
         const start = parseInt(m[2]!, 16);
         const end = parseInt(m[3]!, 16);
-        if (addrNum >= start && addrNum < end) {
+        if (darwinAddr >= start && darwinAddr < end) {
           const prot = m[4]!;
           return {
             success: true,
@@ -150,14 +223,41 @@ export async function checkMemoryProtection(
     }
   }
 
+  // Windows: try native first, fall back to PowerShell
+  if (isKoffiAvailable()) {
+    try {
+      const nativeResult = await nativeMemoryManager.checkMemoryProtection(pid, address);
+      if (nativeResult.success) {
+        return nativeResult;
+      }
+
+      logger.warn('Native Windows memory protection check failed, falling back to PowerShell', {
+        pid,
+        address,
+        error: nativeResult.error,
+        nativeAvailable: isKoffiAvailable(),
+      });
+    } catch (error) {
+      logger.warn('Native Windows memory protection check threw, falling back to PowerShell', {
+        pid,
+        address,
+        error: error instanceof Error ? error.message : String(error),
+        nativeAvailable: isKoffiAvailable(),
+      });
+    }
+  }
+
   try {
-    const addrNum = parseInt(address, 16);
-    if (isNaN(addrNum)) {
+    const winAddr = parseInt(address, 16);
+    if (isNaN(winAddr)) {
       return { success: false, error: 'Invalid address format' };
     }
 
-    const psScript = buildProtectionCheckScript(pid, addrNum);
-    const { stdout } = await executePowerShellScript(psScript, { maxBuffer: 1024 * 1024, timeout: 30000 });
+    const psScript = buildProtectionCheckScript(pid, winAddr);
+    const { stdout } = await executePowerShellScript(psScript, {
+      maxBuffer: 1024 * 1024,
+      timeout: MEMORY_PROTECTION_PWSH_TIMEOUT_MS,
+    });
 
     const _trimmed = stdout.trim();
     if (!_trimmed) throw new Error('PowerShell returned empty output');

@@ -7,9 +7,13 @@ import {
   getToolsForProfile,
   parseToolDomains,
   TIER_ORDER,
-  TIER_DEFAULT_TTL,
   getTierIndex,
+  getToolMinimalTier,
+  getMinSatisfyingTier,
 } from '@server/ToolCatalog';
+import { initRegistry } from '@server/registry/index';
+
+await initRegistry();
 
 describe('ToolCatalog', () => {
   it('parseToolDomains returns null for empty input', () => {
@@ -31,10 +35,10 @@ describe('ToolCatalog', () => {
     expect(names.length).toBeGreaterThan(0);
   });
 
-  it('getToolsForProfile(minimal) returns a non-empty subset of all tools', () => {
-    const minimal = getToolsForProfile('minimal');
-    expect(minimal.length).toBeGreaterThan(0);
-    expect(minimal.length).toBeLessThanOrEqual(allTools.length);
+  it('getToolsForProfile(search) returns a valid subset of all tools', () => {
+    const search = getToolsForProfile('search');
+    expect(search.length).toBeGreaterThanOrEqual(0);
+    expect(search.length).toBeLessThanOrEqual(allTools.length);
   });
 
   it('getToolDomain resolves known tools and returns null for unknown names', () => {
@@ -45,7 +49,6 @@ describe('ToolCatalog', () => {
 
   it('representative tools resolve to expected domains', () => {
     expect(getToolDomain('webpack_enumerate')).toBe('core');
-    expect(getToolDomain('source_map_extract')).toBe('core');
     expect(getToolDomain('framework_state_extract')).toBe('browser');
     expect(getToolDomain('indexeddb_dump')).toBe('browser');
     expect(getToolDomain('electron_attach')).toBe('process');
@@ -61,7 +64,7 @@ describe('ToolCatalog', () => {
     expect(parseToolDomains('browser,obsolete_domain')).toEqual(['browser']);
     expect(getToolsByDomains(['obsolete_domain' as any])).toEqual([]);
 
-    for (const profile of ['search', 'minimal', 'workflow', 'full'] as const) {
+    for (const profile of ['search', 'workflow', 'full'] as const) {
       expect(getProfileDomains(profile)).not.toContain('obsolete_domain' as any);
     }
   });
@@ -72,8 +75,6 @@ describe('ToolCatalog', () => {
       'ghidra_bridge',
       'ida_bridge',
       'native_symbol_sync',
-      'frida_bridge',
-      'jadx_bridge',
     ] as const;
 
     const allNames = new Set(allTools.map((tool) => tool.name));
@@ -82,41 +83,51 @@ describe('ToolCatalog', () => {
       expect(getToolDomain(toolName)).toBeNull();
     }
   });
+
+  it('exposes MCP 2025-11-25 annotations for tools', () => {
+    const toolsWithAnnotations = allTools.filter((t) => t.annotations);
+    expect(toolsWithAnnotations.length).toBeGreaterThan(0);
+
+    // Pick a known tool that should have readOnlyHint (e.g. from maintenance domain)
+    const readOnlyTool = allTools.find((t) => t.name === 'get_token_budget_stats');
+    expect(readOnlyTool).toBeDefined();
+    expect(readOnlyTool!.annotations).toBeDefined();
+    expect(readOnlyTool!.annotations!.readOnlyHint).toBe(true);
+
+    // Pick a known destructive tool (e.g. reset_token_budget)
+    const destructiveTool = allTools.find((t) => t.name === 'reset_token_budget');
+    if (destructiveTool) {
+      expect(destructiveTool.annotations).toBeDefined();
+      expect(destructiveTool.annotations!.destructiveHint).toBe(true);
+    }
+  });
 });
 
 describe('Three-Tier Boost Hierarchy', () => {
-  it('TIER_ORDER defines exactly 4 tiers: search → minimal → workflow → full', () => {
-    expect(TIER_ORDER).toEqual(['search', 'minimal', 'workflow', 'full']);
+  it('TIER_ORDER defines exactly 3 tiers: search → workflow → full', () => {
+    expect(TIER_ORDER).toEqual(['search', 'workflow', 'full']);
   });
 
   it('getTierIndex returns correct indices for tiered profiles', () => {
     expect(getTierIndex('search')).toBe(0);
-    expect(getTierIndex('minimal')).toBe(1);
-    expect(getTierIndex('workflow')).toBe(2);
-    expect(getTierIndex('full')).toBe(3);
+    expect(getTierIndex('workflow')).toBe(1);
+    expect(getTierIndex('full')).toBe(2);
   });
 
   it('getTierIndex returns -1 for unknown profiles', () => {
     expect(getTierIndex('nonexistent' as any)).toBe(-1);
   });
 
-  it('TIER_DEFAULT_TTL has sane values for each profile', () => {
-    expect(TIER_DEFAULT_TTL.search).toBe(0);
-    expect(TIER_DEFAULT_TTL.minimal).toBe(0);
-    expect(TIER_DEFAULT_TTL.workflow).toBe(60);
-    expect(TIER_DEFAULT_TTL.full).toBe(30);
-  });
-
-  it('tiers form a strict subset hierarchy: min ⊂ workflow ⊂ full', () => {
-    const minDomains = new Set(getProfileDomains('minimal'));
+  it('tiers form a strict subset hierarchy: search ⊂ workflow ⊂ full', () => {
+    const searchDomains = new Set(getProfileDomains('search'));
     const workflowDomains = new Set(getProfileDomains('workflow'));
     const fullDomains = new Set(getProfileDomains('full'));
 
-    // min ⊂ workflow
-    for (const domain of minDomains) {
+    // search ⊂ workflow
+    for (const domain of searchDomains) {
       expect(workflowDomains.has(domain)).toBe(true);
     }
-    expect(workflowDomains.size).toBeGreaterThan(minDomains.size);
+    expect(workflowDomains.size).toBeGreaterThan(searchDomains.size);
 
     // workflow ⊂ full
     for (const domain of workflowDomains) {
@@ -126,31 +137,83 @@ describe('Three-Tier Boost Hierarchy', () => {
   });
 
   it('tool counts increase with each tier', () => {
-    const minTools = getToolsForProfile('minimal');
+    const searchTools = getToolsForProfile('search');
     const workflowTools = getToolsForProfile('workflow');
     const fullTools = getToolsForProfile('full');
 
-    expect(minTools.length).toBeGreaterThan(0);
-    expect(workflowTools.length).toBeGreaterThan(minTools.length);
+    expect(searchTools.length).toBeGreaterThanOrEqual(0);
+    expect(workflowTools.length).toBeGreaterThan(searchTools.length);
     expect(fullTools.length).toBeGreaterThan(workflowTools.length);
   });
 
-  it('minimal tier only has browser and maintenance domains', () => {
-    const minDomains = getProfileDomains('minimal');
-    expect(minDomains).toEqual(expect.arrayContaining(['browser', 'maintenance']));
-    expect(minDomains.length).toBe(2);
+  it('search tier is currently empty', () => {
+    const searchDomains = getProfileDomains('search');
+    expect(searchDomains).toEqual([]);
+  });
+
+  it('getToolMinimalTier returns correct tier for known tools', () => {
+    // maintenance domain is in workflow tier
+    expect(getToolMinimalTier('get_token_budget_stats')).toBe('workflow');
+
+    // browser domain is in workflow tier
+    expect(getToolMinimalTier('page_navigate')).toBe('workflow');
+
+    // process domain is in full tier
+    expect(getToolMinimalTier('electron_attach')).toBe('full');
+  });
+
+  it('getToolMinimalTier returns null for unknown tools', () => {
+    expect(getToolMinimalTier('non_existent_tool')).toBeNull();
+  });
+
+  it('getMinSatisfyingTier returns null for empty array', () => {
+    expect(getMinSatisfyingTier([])).toBeNull();
+  });
+
+  it('getMinSatisfyingTier returns minimal tier covering all tools', () => {
+    // All workflow-tier tools -> workflow
+    expect(getMinSatisfyingTier(['get_token_budget_stats'])).toBe('workflow');
+
+    // Mix of workflow tools -> workflow
+    expect(getMinSatisfyingTier(['get_token_budget_stats', 'page_navigate'])).toBe('workflow');
+
+    // Mix of workflow and full -> full
+    expect(
+      getMinSatisfyingTier(['get_token_budget_stats', 'page_navigate', 'electron_attach']),
+    ).toBe('full');
+  });
+
+  it('getMinSatisfyingTier ignores unknown tools', () => {
+    expect(getMinSatisfyingTier(['get_token_budget_stats', 'unknown_tool'])).toBe('workflow');
+    expect(getMinSatisfyingTier(['unknown_tool', 'another_unknown'])).toBeNull();
   });
 
   it('workflow tier adds core, debugger, network, streaming, encoding, graphql, workflow', () => {
     const workflowDomains = new Set(getProfileDomains('workflow'));
-    for (const domain of ['core', 'debugger', 'network', 'streaming', 'encoding', 'graphql', 'workflow']) {
+    for (const domain of [
+      'core',
+      'debugger',
+      'network',
+      'streaming',
+      'encoding',
+      'graphql',
+      'workflow',
+    ]) {
       expect(workflowDomains.has(domain as any)).toBe(true);
     }
   });
 
   it('full tier adds hooks, process, wasm, antidebug, platform, sourcemap, transform', () => {
     const fullDomains = new Set(getProfileDomains('full'));
-    for (const domain of ['hooks', 'process', 'wasm', 'antidebug', 'platform', 'sourcemap', 'transform']) {
+    for (const domain of [
+      'hooks',
+      'process',
+      'wasm',
+      'antidebug',
+      'platform',
+      'sourcemap',
+      'transform',
+    ]) {
       expect(fullDomains.has(domain as any)).toBe(true);
     }
   });

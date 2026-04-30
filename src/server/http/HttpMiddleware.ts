@@ -9,15 +9,10 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { timingSafeEqual as cryptoTimingSafeEqual } from 'node:crypto';
+import { HTTP_CLEANUP_INTERVAL_MS, HTTP_RATE_LIMIT_MAX_IPS } from '@src/constants';
 
-// ---------------------------------------------------------------------------
-// Allowed origins for localhost CSRF protection
-// ---------------------------------------------------------------------------
-const LOCALHOST_ORIGINS = new Set([
-  'http://127.0.0.1',
-  'http://localhost',
-  'http://[::1]',
-]);
+// ── Allowed origins for localhost CSRF protection ──
+const LOCALHOST_ORIGINS = new Set(['http://127.0.0.1', 'http://localhost', 'http://[::1]']);
 
 /**
  * Reject cross-origin requests to localhost when no auth token is set.
@@ -49,9 +44,7 @@ export function checkOrigin(req: IncomingMessage, res: ServerResponse): boolean 
   return false;
 }
 
-// ---------------------------------------------------------------------------
-// Auth middleware
-// ---------------------------------------------------------------------------
+// ── Auth middleware ──
 
 /**
  * If `MCP_AUTH_TOKEN` is set, validates `Authorization: Bearer <token>`.
@@ -68,14 +61,16 @@ export function checkAuth(req: IncomingMessage, res: ServerResponse): boolean {
     const isLocal = SAFE_LOCAL_HOSTS.has(host);
     if (!isLocal && !['1', 'true'].includes((process.env.MCP_ALLOW_INSECURE ?? '').toLowerCase())) {
       res.writeHead(403, { 'Content-Type': 'text/plain' });
-      res.end('Forbidden – MCP_AUTH_TOKEN is required when binding to non-localhost. Set MCP_ALLOW_INSECURE=1 to override.');
+      res.end(
+        'Forbidden – MCP_AUTH_TOKEN is required when binding to non-localhost. Set MCP_ALLOW_INSECURE=1 to override.',
+      );
       return false;
     }
     return true; // local access or explicitly insecure
   }
 
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
+  if (!header?.startsWith('Bearer ')) {
     res.writeHead(401, { 'Content-Type': 'text/plain' });
     res.end('Unauthorized – missing or malformed Authorization header');
     return false;
@@ -94,9 +89,7 @@ export function checkAuth(req: IncomingMessage, res: ServerResponse): boolean {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Body size limit middleware
-// ---------------------------------------------------------------------------
+// ── Body size limit middleware ──
 
 const DEFAULT_MAX_BODY_BYTES = (() => {
   const envVal = parseInt(process.env.MCP_MAX_BODY_BYTES ?? '', 10);
@@ -158,9 +151,7 @@ export function readBodyWithLimit(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Sliding-window rate limiter per IP
-// ---------------------------------------------------------------------------
+// ── Sliding-window rate limiter per IP ──
 
 const RATE_LIMIT_WINDOW_MS = (() => {
   const envVal = parseInt(process.env.MCP_RATE_LIMIT_WINDOW_MS ?? '', 10);
@@ -179,10 +170,10 @@ interface RateLimitEntry {
 const rateLimitStore = new Map<string, RateLimitEntry>();
 
 /** Maximum number of tracked IPs to prevent unbounded memory growth under DDoS. */
-const RATE_LIMIT_MAX_IPS = 10_000;
+const RATE_LIMIT_MAX_IPS = HTTP_RATE_LIMIT_MAX_IPS;
 
-/** Periodic cleanup of stale entries (every 5 minutes). */
-const CLEANUP_INTERVAL_MS = 5 * 60_000;
+/** Periodic cleanup of stale entries. */
+const CLEANUP_INTERVAL_MS = HTTP_CLEANUP_INTERVAL_MS;
 let lastCleanup = Date.now();
 
 function rateLimitCleanup(now: number): void {
@@ -190,7 +181,7 @@ function rateLimitCleanup(now: number): void {
   lastCleanup = now;
   const cutoff = now - RATE_LIMIT_WINDOW_MS;
   for (const [ip, entry] of rateLimitStore) {
-    entry.timestamps = entry.timestamps.filter(t => t > cutoff);
+    entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
     if (entry.timestamps.length === 0) {
       rateLimitStore.delete(ip);
     }
@@ -213,16 +204,12 @@ function rateLimitEvictIfNeeded(): void {
 function getClientIP(req: IncomingMessage): string {
   // Only trust X-Forwarded-For when explicitly opted in via MCP_TRUST_PROXY
   // Without this, an attacker can spoof XFF to bypass rate limiting.
-  const trustProxy = ['1', 'true'].includes(
-    (process.env.MCP_TRUST_PROXY ?? '').toLowerCase(),
-  );
+  const trustProxy = ['1', 'true'].includes((process.env.MCP_TRUST_PROXY ?? '').toLowerCase());
 
   if (trustProxy) {
     const forwarded = req.headers['x-forwarded-for'];
     if (forwarded) {
-      const first = Array.isArray(forwarded)
-        ? forwarded[0]!
-        : forwarded.split(',')[0]!;
+      const first = Array.isArray(forwarded) ? forwarded[0]! : forwarded.split(',')[0]!;
       return first.trim();
     }
   }
@@ -241,7 +228,11 @@ function getClientIP(req: IncomingMessage): string {
  *   by `checkAuth`. Do NOT infer from the presence of the Authorization header
  *   alone, as an attacker could spoof the header to obtain the higher limit.
  */
-export function checkRateLimit(req: IncomingMessage, res: ServerResponse, authenticated = false): boolean {
+export function checkRateLimit(
+  req: IncomingMessage,
+  res: ServerResponse,
+  authenticated = false,
+): boolean {
   // Allow disabling rate limiting (e.g. behind an external rate limiter)
   if (['0', 'false'].includes((process.env.MCP_RATE_LIMIT_ENABLED ?? '').toLowerCase())) {
     return true;
@@ -263,7 +254,7 @@ export function checkRateLimit(req: IncomingMessage, res: ServerResponse, authen
 
   // Evict timestamps outside the window
   const cutoff = now - RATE_LIMIT_WINDOW_MS;
-  entry.timestamps = entry.timestamps.filter(t => t > cutoff);
+  entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
 
   if (entry.timestamps.length >= maxRequests) {
     const retryAfterSec = Math.ceil(RATE_LIMIT_WINDOW_MS / 1000);

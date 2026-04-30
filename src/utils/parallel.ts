@@ -23,9 +23,14 @@ export interface TaskResult<T> {
 export async function parallelExecute<T, R>(
   items: T[],
   executor: (item: T, index: number) => Promise<R>,
-  options: ParallelOptions = {}
+  options: ParallelOptions = {},
 ): Promise<TaskResult<R>[]> {
-  const { maxConcurrency = PARALLEL_DEFAULT_CONCURRENCY, timeout = PARALLEL_DEFAULT_TIMEOUT_MS, retryOnError = false, maxRetries = PARALLEL_DEFAULT_MAX_RETRIES } = options;
+  const {
+    maxConcurrency = PARALLEL_DEFAULT_CONCURRENCY,
+    timeout = PARALLEL_DEFAULT_TIMEOUT_MS,
+    retryOnError = false,
+    maxRetries = PARALLEL_DEFAULT_MAX_RETRIES,
+  } = options;
 
   const results: TaskResult<R>[] = [];
   const executing = new Set<Promise<void>>();
@@ -43,8 +48,14 @@ export async function parallelExecute<T, R>(
           const result = await new Promise<R>((resolve, reject) => {
             const timer = setTimeout(() => reject(new Error('Task timeout')), timeout);
             executor(item, i).then(
-              (v) => { clearTimeout(timer); resolve(v); },
-              (e) => { clearTimeout(timer); reject(e); }
+              (v) => {
+                clearTimeout(timer);
+                resolve(v);
+              },
+              (e) => {
+                clearTimeout(timer);
+                reject(e);
+              },
             );
           });
 
@@ -58,7 +69,9 @@ export async function parallelExecute<T, R>(
           lastError = error instanceof Error ? error : new Error(String(error));
           if (attempt < (retryOnError ? maxRetries : 0)) {
             logger.warn(`Task ${i} failed, retrying (${attempt + 1}/${maxRetries})...`);
-            await new Promise((resolve) => setTimeout(resolve, PARALLEL_RETRY_BACKOFF_BASE_MS * (attempt + 1)));
+            await new Promise((resolve) =>
+              setTimeout(resolve, PARALLEL_RETRY_BACKOFF_BASE_MS * (attempt + 1)),
+            );
           }
         }
       }
@@ -70,10 +83,9 @@ export async function parallelExecute<T, R>(
       };
     })();
 
-    const wrappedTask = task.then(
-      () => { executing.delete(wrappedTask); },
-      () => { executing.delete(wrappedTask); }
-    );
+    const wrappedTask = task.finally(() => {
+      executing.delete(wrappedTask);
+    });
     executing.add(wrappedTask);
 
     if (executing.size >= maxConcurrency) {
@@ -89,14 +101,14 @@ export async function parallelExecute<T, R>(
 export async function batchProcess<T, R>(
   items: T[],
   executor: (batch: T[]) => Promise<R[]>,
-  batchSize: number = 10
+  batchSize: number = 10,
 ): Promise<R[]> {
   const results: R[] = [];
 
   for (let i = 0; i < items.length; i += batchSize) {
     const batch = items.slice(i, i + batchSize);
     logger.debug(
-      `Processing batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(items.length / batchSize)}`
+      `Processing batch ${Math.floor(i / batchSize) + 1}/${Math.ceil(items.length / batchSize)}`,
     );
 
     try {
@@ -129,7 +141,7 @@ export class TaskQueue<T, R> {
   async add(item: T): Promise<R> {
     return new Promise((resolve, reject) => {
       this.queue.push({ item, resolve, reject });
-      this.process();
+      void this.process();
     });
   }
 
@@ -150,7 +162,7 @@ export class TaskQueue<T, R> {
       task.reject(error instanceof Error ? error : new Error(String(error)));
     } finally {
       this.running--;
-      this.process();
+      void this.process();
     }
   }
 

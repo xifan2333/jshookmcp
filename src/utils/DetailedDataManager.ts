@@ -51,6 +51,9 @@ export class DetailedDataManager {
 
   constructor() {
     this.cleanupInterval = setInterval(() => this.cleanup(), 5 * 60 * 1000);
+    if (typeof this.cleanupInterval === 'object' && 'unref' in this.cleanupInterval) {
+      this.cleanupInterval.unref();
+    }
   }
 
   /** @deprecated Use constructor injection. Kept for backward compatibility. */
@@ -100,7 +103,19 @@ export class DetailedDataManager {
     return (Object(value) as Record<string, unknown>)[key];
   }
 
-  smartHandle<T>(data: T, threshold = DETAILED_DATA_SMART_THRESHOLD_BYTES): T | DetailedDataResponse {
+  smartHandle<T>(
+    data: T,
+    threshold = DETAILED_DATA_SMART_THRESHOLD_BYTES,
+  ): T | DetailedDataResponse {
+    // SECURITY: Check strings against threshold — they can be arbitrarily large.
+    // Only skip serialization for true primitives (number, boolean, null, undefined).
+    if (data === null || data === undefined) return data;
+    if (typeof data !== 'object' && typeof data !== 'string') return data;
+    if (typeof data === 'string') {
+      if (data.length <= threshold) return data;
+      // Large string — fall through to store/summarize
+    }
+
     const { json: jsonStr, size } = this.serializeWithMemo(data);
 
     if (size <= threshold) {
@@ -114,7 +129,7 @@ export class DetailedDataManager {
   private createDetailedResponseWithSize(
     data: unknown,
     jsonStr: string,
-    size: number
+    size: number,
   ): DetailedDataResponse {
     const detailId = this.storeWithSize(data, size);
     const summary = this.generateSummaryFromJson(data, jsonStr, size);
@@ -153,7 +168,7 @@ export class DetailedDataManager {
 
     this.cache.set(detailId, entry);
     logger.debug(
-      `Stored detailed data: ${detailId}, size: ${(size / 1024).toFixed(1)}KB, expires in ${ttl / 1000}s`
+      `Stored detailed data: ${detailId}, size: ${(size / 1024).toFixed(1)}KB, expires in ${ttl / 1000}s`,
     );
 
     return detailId;
@@ -181,7 +196,7 @@ export class DetailedDataManager {
       if (remainingTime < 5 * 60 * 1000) {
         cached.expiresAt = Math.min(now + this.EXTEND_DURATION, now + this.MAX_TTL);
         logger.debug(
-          `Auto-extended detailId ${detailId}, new expiry: ${new Date(cached.expiresAt).toISOString()}`
+          `Auto-extended detailId ${detailId}, new expiry: ${new Date(cached.expiresAt).toISOString()}`,
         );
       }
     }
@@ -228,7 +243,7 @@ export class DetailedDataManager {
         const properties = keys.filter((k) => typeof data[k] !== 'function');
 
         summary.structure.methods = methods.slice(0, 30);
-        summary.structure.properties = properties.slice(0, 30);
+        summary.structure.properties = properties.slice(0, 50);
       } else {
         summary.structure.length = data.length;
       }
@@ -270,7 +285,7 @@ export class DetailedDataManager {
       const entry = this.cache.get(oldestId)!;
       this.cache.delete(oldestId);
       logger.info(
-        `Evicted LRU entry: ${oldestId}, last accessed: ${new Date(entry.lastAccessedAt).toISOString()}, access count: ${entry.accessCount}`
+        `Evicted LRU entry: ${oldestId}, last accessed: ${new Date(entry.lastAccessedAt).toISOString()}, access count: ${entry.accessCount}`,
       );
     }
   }
@@ -292,7 +307,7 @@ export class DetailedDataManager {
     cached.expiresAt = newExpiresAt;
 
     logger.info(
-      `Extended detailId ${detailId} by ${extendBy / 1000}s, new expiry: ${new Date(newExpiresAt).toISOString()}`
+      `Extended detailId ${detailId} by ${extendBy / 1000}s, new expiry: ${new Date(newExpiresAt).toISOString()}`,
     );
   }
 
@@ -332,7 +347,7 @@ export class DetailedDataManager {
     }));
 
     entries.sort(
-      (a, b) => new Date(b.lastAccessedAt).getTime() - new Date(a.lastAccessedAt).getTime()
+      (a, b) => new Date(b.lastAccessedAt).getTime() - new Date(a.lastAccessedAt).getTime(),
     );
 
     return entries;

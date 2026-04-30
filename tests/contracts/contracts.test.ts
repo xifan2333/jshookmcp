@@ -1,152 +1,126 @@
 import { describe, expect, it } from 'vitest';
 import {
-  toolNode,
-  sequenceNode,
-  parallelNode,
-  branchNode,
+  defineWorkflow,
+  toolStep,
+  sequenceStep,
+  parallelStep,
+  branchStep,
   type ToolNode,
   type SequenceNode,
   type ParallelNode,
   type BranchNode,
-  type WorkflowContract,
-  type WorkflowExecutionContext,
 } from '@server/workflows/WorkflowContract';
-import {
-  PluginLifecycleOrder,
-  isValidLifecycleTransition,
-  defaultValidationResult,
-  type PluginState,
-} from '@server/plugins/PluginContract';
 import {
   NoopInstrumentation,
   SpanNames,
   MetricNames,
 } from '@server/observability/InstrumentationContract';
 
-/* ================================================================== */
-/*  WorkflowContract                                                   */
-/* ================================================================== */
+const alwaysTruePredicate = () => true;
 
-describe('WorkflowContract - builder helpers', () => {
-  it('toolNode creates a ToolNode with kind=tool', () => {
-    const node: ToolNode = toolNode('step1', 'my_tool');
+describe('WorkflowContract step helpers', () => {
+  it('toolStep creates a ToolNode with kind=tool', () => {
+    const node: ToolNode = toolStep('step1', 'my_tool');
     expect(node.kind).toBe('tool');
     expect(node.id).toBe('step1');
     expect(node.toolName).toBe('my_tool');
     expect(node.input).toBeUndefined();
   });
 
-  it('toolNode accepts options object', () => {
-    const node = toolNode('step2', 'tool2', {
+  it('toolStep accepts input, retry, timeout, and inputFrom', () => {
+    const node = toolStep('step2', 'tool2', {
       input: { key: 'value' },
+      inputFrom: { copied: 'step1.result' },
       retry: { maxAttempts: 3, backoffMs: 1000, multiplier: 2 },
       timeoutMs: 5000,
     });
     expect(node.input).toEqual({ key: 'value' });
+    expect(node.inputFrom).toEqual({ copied: 'step1.result' });
     expect(node.retry?.maxAttempts).toBe(3);
     expect(node.timeoutMs).toBe(5000);
   });
 
-  it('sequenceNode creates a SequenceNode', () => {
-    const inner = toolNode('a', 'tool_a');
-    const node: SequenceNode = sequenceNode('seq1', [inner]);
+  it('sequenceStep creates a SequenceNode', () => {
+    const node: SequenceNode = sequenceStep('seq1', (s) => {
+      s.step(toolStep('a', 'tool_a'));
+    });
     expect(node.kind).toBe('sequence');
     expect(node.steps).toHaveLength(1);
-    expect(node.steps[0]).toBe(inner);
+    expect(node.steps[0]!.id).toBe('a');
+    expect((node.steps[0] as ToolNode).toolName).toBe('tool_a');
   });
 
-  it('parallelNode creates a ParallelNode with defaults', () => {
-    const a = toolNode('a', 'tool_a');
-    const b = toolNode('b', 'tool_b');
-    const node: ParallelNode = parallelNode('par1', [a, b]);
+  it('parallelStep creates a ParallelNode with defaults', () => {
+    const node: ParallelNode = parallelStep('par1', (p) => {
+      p.step(toolStep('a', 'tool_a'));
+      p.step(toolStep('b', 'tool_b'));
+    });
     expect(node.kind).toBe('parallel');
-    expect(node.maxConcurrency).toBe(4); // default
-    expect(node.failFast).toBe(false); // default
+    expect(node.maxConcurrency).toBe(4);
+    expect(node.failFast).toBe(false);
   });
 
-  it('parallelNode accepts custom concurrency and failFast', () => {
-    const node = parallelNode('par2', [], 2, true);
+  it('parallelStep accepts custom concurrency and failFast', () => {
+    const node = parallelStep('par2', (p) => {
+      p.maxConcurrency(2).failFast(true);
+    });
     expect(node.maxConcurrency).toBe(2);
     expect(node.failFast).toBe(true);
   });
 
-  it('branchNode creates a BranchNode with predicateId', () => {
-    const t = toolNode('t', 'tool_t');
-    const f = toolNode('f', 'tool_f');
-    const node: BranchNode = branchNode('br1', 'my_predicate', t, f);
+  it('branchStep creates a BranchNode with predicateId', () => {
+    const node: BranchNode = branchStep('br1', 'my_predicate', (b) => {
+      b.whenTrue(toolStep('t', 'tool_t'));
+      b.whenFalse(toolStep('f', 'tool_f'));
+    });
     expect(node.kind).toBe('branch');
     expect(node.predicateId).toBe('my_predicate');
-    expect(node.whenTrue).toBe(t);
-    expect(node.whenFalse).toBe(f);
+    expect(node.whenTrue.id).toBe('t');
+    expect(node.whenFalse?.id).toBe('f');
     expect(node.predicateFn).toBeUndefined();
   });
 
-  it('branchNode accepts optional predicateFn', () => {
-    const t = toolNode('t', 'tool_t');
-    const fn = () => true;
-    const node = branchNode('br2', 'pred', t, undefined, fn);
-    expect(node.predicateFn).toBe(fn);
+  it('branchStep accepts optional predicateFn', () => {
+    const node = branchStep('br2', 'pred', (b) => {
+      b.predicateFn(alwaysTruePredicate).whenTrue(toolStep('t', 'tool_t'));
+    });
+    expect(node.predicateFn).toBe(alwaysTruePredicate);
     expect(node.whenFalse).toBeUndefined();
   });
-});
 
-describe('WorkflowContract - node composition', () => {
   it('nodes can be nested arbitrarily', () => {
-    const leaf = toolNode('leaf', 'tool_leaf');
-    const branch = branchNode('br', 'check', leaf);
-    const par = parallelNode('par', [leaf, branch]);
-    const root = sequenceNode('root', [par, leaf]);
+    const root = sequenceStep('root', (s) => {
+      s.parallel('par', (p) => {
+        p.step(toolStep('leaf1', 'tool_leaf'));
+        p.step(
+          branchStep('br', 'check', (b) => {
+            b.whenTrue(toolStep('leaf2', 'tool_leaf'));
+          }),
+        );
+      });
+      s.step(toolStep('leaf3', 'tool_leaf'));
+    });
 
     expect(root.kind).toBe('sequence');
-    expect(root.steps[0].kind).toBe('parallel');
-    expect((root.steps[0] as ParallelNode).steps[1].kind).toBe('branch');
+    expect(root.steps[0]!.kind).toBe('parallel');
+    expect((root.steps[0] as ParallelNode).steps[1]!.kind).toBe('branch');
+  });
+
+  it('defineWorkflow builds a valid contract', () => {
+    const contract = defineWorkflow('wf1', 'Test Workflow', (w) =>
+      w
+        .description('A test')
+        .timeoutMs(10000)
+        .buildGraph(() => toolStep('root', 'my_tool')),
+    );
+
+    expect(contract.kind).toBe('workflow-contract');
+    expect(contract.id).toBe('wf1');
+    expect(contract.displayName).toBe('Test Workflow');
+    expect(contract.timeoutMs).toBe(10000);
+    expect(contract.build({} as never).kind).toBe('tool');
   });
 });
-
-/* ================================================================== */
-/*  PluginContract                                                     */
-/* ================================================================== */
-
-describe('PluginContract - lifecycle', () => {
-  it('PluginLifecycleOrder is in correct order', () => {
-    expect(PluginLifecycleOrder).toEqual([
-      'loaded', 'validated', 'registered', 'activated', 'deactivated', 'unloaded',
-    ]);
-  });
-
-  it('allows forward transitions', () => {
-    expect(isValidLifecycleTransition('loaded', 'validated')).toBe(true);
-    expect(isValidLifecycleTransition('validated', 'registered')).toBe(true);
-    expect(isValidLifecycleTransition('registered', 'activated')).toBe(true);
-    expect(isValidLifecycleTransition('activated', 'deactivated')).toBe(true);
-    expect(isValidLifecycleTransition('deactivated', 'unloaded')).toBe(true);
-  });
-
-  it('rejects backward transitions', () => {
-    expect(isValidLifecycleTransition('validated', 'loaded')).toBe(false);
-    expect(isValidLifecycleTransition('activated', 'loaded')).toBe(false);
-    expect(isValidLifecycleTransition('unloaded', 'loaded')).toBe(false);
-  });
-
-  it('rejects skipping transitions', () => {
-    expect(isValidLifecycleTransition('loaded', 'activated')).toBe(false);
-    expect(isValidLifecycleTransition('loaded', 'unloaded')).toBe(false);
-  });
-
-  it('allows activated → deactivated special case', () => {
-    expect(isValidLifecycleTransition('activated', 'deactivated')).toBe(true);
-  });
-
-  it('defaultValidationResult returns valid with no errors', () => {
-    const result = defaultValidationResult();
-    expect(result.valid).toBe(true);
-    expect(result.errors).toEqual([]);
-  });
-});
-
-/* ================================================================== */
-/*  InstrumentationContract                                            */
-/* ================================================================== */
 
 describe('InstrumentationContract - NoopInstrumentation', () => {
   it('startSpan returns a SpanLike that does not throw', () => {

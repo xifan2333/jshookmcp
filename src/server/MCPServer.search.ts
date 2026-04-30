@@ -6,477 +6,239 @@
  *  - activate_tools: register specific tools by name
  *  - deactivate_tools: unregister specific activated tools
  *  - activate_domain: register all tools in a domain
+ *  - call_tool: proxy to invoke any tool by name (bridges clients lacking tools/list_changed)
+ *
+ * This file is a thin facade that re-exports the public API and wires handlers
+ * via registerSearchMetaTools. Implementation lives in sub-modules:
+ *   MCPServer.search.helpers.ts
+ *   MCPServer.search.validation.ts
+ *   MCPServer.search.handlers.search.ts
+ *   MCPServer.search.handlers.activate.ts
+ *   MCPServer.search.handlers.domain.ts
+ *   MCPServer.search.handlers.route.ts
+ *   MCPServer.search.handlers.extensions.ts
  */
-import { z } from 'zod';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { logger } from '@utils/logger';
-import { asErrorResponse, asTextResponse } from '@server/domains/shared/response';
-import { allTools, getToolDomain, getToolsByDomains } from '@server/ToolCatalog';
-import { createToolHandlerMap } from '@server/ToolHandlerMap';
+import { asErrorResponse } from '@server/domains/shared/response';
 import type { MCPServerContext } from '@server/MCPServer.context';
-import { ToolSearchEngine } from '@server/ToolSearch';
+import { getAllDomains } from '@server/registry/index';
+import { buildZodShape } from '@server/MCPServer.schema';
+import type { z } from 'zod';
 import type { ToolResponse } from '@server/types';
-import { ALL_DOMAINS, ALL_REGISTRATIONS } from '@server/registry/index';
+
+// ── re-exports (public API) ──
+
+export { buildSearchSignature, getSearchEngine } from '@server/MCPServer.search.helpers';
+export { buildDomainDescription } from '@server/MCPServer.search.helpers';
+
+// ── handler imports ──
+
+import { buildDomainDescription } from '@server/MCPServer.search.helpers';
+import { handleSearchTools } from '@server/MCPServer.search.handlers.search';
 import {
-  SEARCH_WORKFLOW_BOOST_TIERS,
-  SEARCH_WORKFLOW_DOMAIN_BOOST_MULTIPLIER,
-} from '@src/constants';
+  handleActivateTools,
+  handleDeactivateTools,
+} from '@server/MCPServer.search.handlers.activate';
+import { handleActivateDomain } from '@server/MCPServer.search.handlers.domain';
+import { handleRouteTool, handleDescribeTool } from '@server/MCPServer.search.handlers.route';
+import { handleCallTool } from '@server/MCPServer.search.handlers.call';
 
-/* ---------- helpers ---------- */
+// ── single-source meta-tool definitions ──
 
-function getActiveToolNames(ctx: MCPServerContext): Set<string> {
-  const names = new Set(ctx.selectedTools.map((t) => t.name));
-  for (const name of ctx.boostedToolNames) names.add(name);
-  for (const name of ctx.activatedToolNames) names.add(name);
-  return names;
+interface MetaToolDef {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  handler: (ctx: MCPServerContext, args: Record<string, unknown>) => Promise<ToolResponse>;
 }
 
-function getExtensionDomainMap(ctx: MCPServerContext): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const record of ctx.extensionToolsByName.values()) {
-    map.set(record.name, record.domain);
-  }
-  return map;
-}
-
-function getCombinedTools(ctx: MCPServerContext): typeof allTools {
-  const tools = new Map(allTools.map((tool) => [tool.name, tool]));
-  for (const record of ctx.extensionToolsByName.values()) {
-    tools.set(record.name, record.tool);
-  }
-  return [...tools.values()];
-}
-
-function getSearchEngine(ctx: MCPServerContext): ToolSearchEngine {
-  const tools = getCombinedTools(ctx);
-  const extensionDomains = getExtensionDomainMap(ctx);
-  const domainScoreMultipliers = new Map<string, number>();
-  const toolScoreMultipliers = new Map<string, number>();
-  for (const record of ctx.extensionToolsByName.values()) {
-    toolScoreMultipliers.set(record.name, 1.12);
-  }
-  if (SEARCH_WORKFLOW_BOOST_TIERS.has(ctx.currentTier)) {
-    domainScoreMultipliers.set('workflow', SEARCH_WORKFLOW_DOMAIN_BOOST_MULTIPLIER);
-  }
-  if (ctx.extensionWorkflowRuntimeById.size > 0) {
-    toolScoreMultipliers.set('run_extension_workflow', 1.35);
-    toolScoreMultipliers.set('list_extension_workflows', 1.25);
-  }
-  return new ToolSearchEngine(tools, extensionDomains, domainScoreMultipliers, toolScoreMultipliers);
-}
-
-function getToolByName(ctx: MCPServerContext): Map<string, typeof allTools[number]> {
-  return new Map(getCombinedTools(ctx).map((tool) => [tool.name, tool]));
-}
-
-/** Generate domain summary description from discovered manifests. */
-function buildDomainDescription(ctx: MCPServerContext): string {
-  const groups: Record<string, number> = {};
-  for (const r of ALL_REGISTRATIONS) {
-    groups[r.domain] = (groups[r.domain] ?? 0) + 1;
-  }
-  for (const record of ctx.extensionToolsByName.values()) {
-    groups[record.domain] = (groups[record.domain] ?? 0) + 1;
-  }
-  const totalTools = ALL_REGISTRATIONS.length + ctx.extensionToolsByName.size;
-  const parts = Object.entries(groups)
-    .sort((a, b) => b[1] - a[1])
-    .map(([domain, count]) => `${domain} (${count})`)
-    .join(' | ');
-  const extensionCount = ctx.extensionToolsByName.size;
-  const workflowBias = SEARCH_WORKFLOW_BOOST_TIERS.has(ctx.currentTier)
-    ? ` ${ctx.currentTier}-tier sessions boost ranking for workflow-domain results.`
-    : '';
-  return `Search ${totalTools} tools across ${Object.keys(groups).length} capability domains. ` +
-    `This includes built-in tools plus any loaded plugin/workflow tools (${extensionCount} currently loaded). ` +
-    `Search before attempting unfamiliar tasks, and prioritize plugin/workflow matches when they fit the task.${workflowBias} ` +
-    `Domains: ${parts}.`;
-}
-
-/* ---------- input validation ---------- */
-
-function validateToolNameArray(args: Record<string, unknown>): { names: string[]; error?: string } {
-  const raw = args.names;
-  if (!Array.isArray(raw) || raw.length === 0) {
-    return { names: [], error: 'names must be a non-empty array' };
-  }
-  const names: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string' || item.length === 0) {
-      return { names: [], error: 'invalid tool name: expected non-empty string' };
-    }
-    names.push(item);
-  }
-  return { names };
-}
-
-/* ---------- search_tools handler ---------- */
-
-async function handleSearchTools(
-  ctx: MCPServerContext,
-  args: Record<string, unknown>
-): Promise<ToolResponse> {
-  const query = args.query as string;
-  const topK = (args.top_k as number | undefined) ?? 10;
-
-  const engine = getSearchEngine(ctx);
-  const activeNames = getActiveToolNames(ctx);
-  const results = engine.search(query, topK, activeNames);
-
-  return asTextResponse(
-    JSON.stringify(
-      {
-        query,
-        resultCount: results.length,
-        results,
-        hint: 'Use extensions_reload first to load plugin/workflow tools, then activate_tools for specific matches or activate_domain for an entire domain.',
-      },
-      null,
-      2
-    )
-  );
-}
-
-/* ---------- activate_tools handler ---------- */
-
-async function handleActivateTools(
-  ctx: MCPServerContext,
-  args: Record<string, unknown>
-): Promise<ToolResponse> {
-  const { names, error } = validateToolNameArray(args);
-  if (error) {
-    return asTextResponse(JSON.stringify({ success: false, error }));
-  }
-
-  const activeNames = getActiveToolNames(ctx);
-  const activated: string[] = [];
-  const alreadyActive: string[] = [];
-  const notFound: string[] = [];
-
-  for (const name of names) {
-    if (activeNames.has(name)) {
-      alreadyActive.push(name);
-      continue;
-    }
-    const toolDef = getToolByName(ctx).get(name);
-    if (!toolDef) {
-      notFound.push(name);
-      continue;
-    }
-    const registeredTool = ctx.registerSingleTool(toolDef);
-    ctx.activatedToolNames.add(name);
-    ctx.activatedRegisteredTools.set(name, registeredTool);
-    const extensionRecord = ctx.extensionToolsByName.get(name);
-    if (extensionRecord) {
-      extensionRecord.registeredTool = registeredTool;
-    }
-
-    const domain = getToolDomain(name) ?? ctx.extensionToolsByName.get(name)?.domain;
-    if (domain) {
-      ctx.enabledDomains.add(domain);
-    }
-
-    // Use stored handler for extension tools; built-in handler map for core tools
-    if (extensionRecord?.handler) {
-      ctx.router.addHandlers({ [name]: extensionRecord.handler as Parameters<typeof ctx.router.addHandlers>[0][string] });
-    } else {
-      const newToolNames = new Set([name]);
-      const newHandlers = createToolHandlerMap(ctx.handlerDeps, newToolNames);
-      ctx.router.addHandlers(newHandlers);
-    }
-
-    activated.push(name);
-    activeNames.add(name);
-  }
-
-  if (activated.length > 0) {
-    try {
-      await ctx.server.sendToolListChanged();
-    } catch (e) {
-      logger.warn('sendToolListChanged failed:', e);
-    }
-  }
-
-  logger.info(`activate_tools: activated ${activated.length}, already_active ${alreadyActive.length}, not_found ${notFound.length}`);
-
-  return asTextResponse(
-    JSON.stringify({
-      success: true,
-      activated,
-      alreadyActive,
-      notFound,
-      totalActive: activeNames.size,
-    })
-  );
-}
-
-/* ---------- deactivate_tools handler ---------- */
-
-async function handleDeactivateTools(
-  ctx: MCPServerContext,
-  args: Record<string, unknown>
-): Promise<ToolResponse> {
-  const { names, error } = validateToolNameArray(args);
-  if (error) {
-    return asTextResponse(JSON.stringify({ success: false, error }));
-  }
-
-  const deactivated: string[] = [];
-  const notActivated: string[] = [];
-
-  for (const name of names) {
-    if (!ctx.activatedToolNames.has(name)) {
-      notActivated.push(name);
-      continue;
-    }
-
-    const registeredTool = ctx.activatedRegisteredTools.get(name);
-    if (registeredTool) {
-      try {
-        registeredTool.remove();
-      } catch (e) {
-        logger.warn(`Failed to remove activated tool "${name}":`, e);
-      }
-    }
-
-    ctx.router.removeHandler(name);
-    ctx.activatedToolNames.delete(name);
-    ctx.activatedRegisteredTools.delete(name);
-    const extensionRecord = ctx.extensionToolsByName.get(name);
-    if (extensionRecord) {
-      extensionRecord.registeredTool = undefined;
-    }
-    deactivated.push(name);
-  }
-
-  if (deactivated.length > 0) {
-    try {
-      await ctx.server.sendToolListChanged();
-    } catch (e) {
-      logger.warn('sendToolListChanged failed:', e);
-    }
-  }
-
-  logger.info(`deactivate_tools: deactivated ${deactivated.length}, not_activated ${notActivated.length}`);
-
-  return asTextResponse(
-    JSON.stringify({
-      success: true,
-      deactivated,
-      notActivated,
-      hint: 'Deactivated tools are no longer available. Search again to find alternatives.',
-    })
-  );
-}
-
-/* ---------- activate_domain handler ---------- */
-
-async function handleActivateDomain(
-  ctx: MCPServerContext,
-  args: Record<string, unknown>
-): Promise<ToolResponse> {
-  const domain = typeof args.domain === 'string' ? args.domain : '';
-  if (!domain) {
-    return asTextResponse(
-      JSON.stringify({ success: false, error: 'domain must be a non-empty string' })
-    );
-  }
-  const validDomains = new Set<string>(ALL_DOMAINS);
-  for (const record of ctx.extensionToolsByName.values()) {
-    validDomains.add(record.domain);
-  }
-
-  if (!validDomains.has(domain)) {
-    return asTextResponse(
-      JSON.stringify({
-        success: false,
-        error: `Unknown domain "${domain}". Valid: ${[...validDomains].join(', ')}`,
-      })
-    );
-  }
-
-  const domainTools = [
-    ...getToolsByDomains([domain]),
-    ...[...ctx.extensionToolsByName.values()]
-      .filter((record) => record.domain === domain)
-      .map((record) => record.tool),
-  ];
-  const activeNames = getActiveToolNames(ctx);
-  const activated: string[] = [];
-
-  ctx.enabledDomains.add(domain);
-
-  for (const toolDef of domainTools) {
-    if (activeNames.has(toolDef.name)) continue;
-
-    const registeredTool = ctx.registerSingleTool(toolDef);
-    ctx.activatedToolNames.add(toolDef.name);
-    ctx.activatedRegisteredTools.set(toolDef.name, registeredTool);
-    const extensionRecord = ctx.extensionToolsByName.get(toolDef.name);
-    if (extensionRecord) {
-      extensionRecord.registeredTool = registeredTool;
-    }
-    activated.push(toolDef.name);
-  }
-
-  if (activated.length > 0) {
-    // Built-in tools: use handler map; extension tools: use stored handlers
-    const builtinNames = new Set(activated.filter((n) => !ctx.extensionToolsByName.has(n)));
-    if (builtinNames.size > 0) {
-      const newHandlers = createToolHandlerMap(ctx.handlerDeps, builtinNames);
-      ctx.router.addHandlers(newHandlers);
-    }
-    for (const name of activated) {
-      const extRecord = ctx.extensionToolsByName.get(name);
-      if (extRecord?.handler) {
-        ctx.router.addHandlers({ [name]: extRecord.handler as Parameters<typeof ctx.router.addHandlers>[0][string] });
-      }
-    }
-
-    try {
-      await ctx.server.sendToolListChanged();
-    } catch (e) {
-      logger.warn('sendToolListChanged failed:', e);
-    }
-  }
-
-  logger.info(`activate_domain: domain="${domain}", activated ${activated.length} tools`);
-
-  return asTextResponse(
-    JSON.stringify({
-      success: true,
-      domain,
-      activated: activated.length,
-      activatedTools: activated,
-      totalDomainTools: domainTools.length,
-    })
-  );
-}
-
-async function handleExtensionsReload(ctx: MCPServerContext): Promise<ToolResponse> {
-  const result = await ctx.reloadExtensions();
-  return asTextResponse(JSON.stringify(result, null, 2));
-}
-
-async function handleExtensionsList(ctx: MCPServerContext): Promise<ToolResponse> {
-  const result = ctx.listExtensions();
-  return asTextResponse(JSON.stringify(result, null, 2));
-}
-
-/* ---------- registration ---------- */
-
-export function registerSearchMetaTools(ctx: MCPServerContext): void {
-  ctx.server.registerTool(
-    'search_tools',
+function buildMetaToolDefinitions(ctx: MCPServerContext): MetaToolDef[] {
+  return [
     {
+      name: 'search_tools',
       description: buildDomainDescription(ctx),
       inputSchema: {
-        query: z.string().describe('Search query: keywords, tool name, domain name, or description fragment'),
-        top_k: z.number().optional().describe('Max results to return (default: 10, max: 30)'),
-      } as unknown as Record<string, z.ZodAny>,
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description:
+              'Before calling, distill your intent into 2-5 key concepts: what action, on what target, in which domain. ' +
+              'Pass only those distilled keywords — not the original user request.',
+          },
+          top_k: { type: 'number', description: 'Max results to return (default: 10, max: 30)' },
+        },
+        required: ['query'],
+      },
+      handler: handleSearchTools,
     },
-    async (args: Record<string, unknown>) => {
-      try {
-        return await handleSearchTools(ctx, args);
-      } catch (error) {
-        logger.error('search_tools failed', error);
-        return asErrorResponse(error);
-      }
-    }
-  );
-
-  ctx.server.registerTool(
-    'activate_tools',
     {
+      name: 'route_tool',
       description:
-        'Dynamically register specific tools by name. ' +
-        'Use after search_tools to enable exactly the tools you need. ' +
-        'Activated tools appear in the tool list immediately.',
+        'One-stop tool router: accepts a natural language task description, returns recommended tools and next actions. ' +
+        'Automatically detects workflow patterns, recommends activation order, and provides example arguments. ' +
+        'Use this instead of search_tools when you want guided tool discovery with actionable next steps.',
       inputSchema: {
-        names: z.array(z.string()).describe('Array of tool names to activate (from search_tools results)'),
-      } as unknown as Record<string, z.ZodAny>,
+        type: 'object',
+        properties: {
+          task: {
+            type: 'string',
+            description: 'Natural language description of the task you want to accomplish',
+          },
+          context: {
+            type: 'object',
+            description: 'Optional context hints for routing',
+            properties: {
+              preferredDomain: {
+                type: 'string',
+                description: 'Domain preference (e.g., "browser", "network")',
+              },
+              autoActivate: {
+                type: 'boolean',
+                description: 'Whether to auto-activate recommended tools (default: false)',
+              },
+              maxRecommendations: {
+                type: 'number',
+                description: 'Maximum number of recommendations (default: 5)',
+              },
+            },
+          },
+        },
+        required: ['task'],
+      },
+      handler: handleRouteTool,
     },
-    async (args: Record<string, unknown>) => {
-      try {
-        return await handleActivateTools(ctx, args);
-      } catch (error) {
-        logger.error('activate_tools failed', error);
-        return asErrorResponse(error);
-      }
-    }
-  );
-
-  ctx.server.registerTool(
-    'deactivate_tools',
     {
+      name: 'describe_tool',
+      description:
+        'Get detailed information about a specific tool, including its input schema. ' +
+        'Use this to see the exact parameters a tool expects before calling it.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Tool name to describe' },
+        },
+        required: ['name'],
+      },
+      handler: handleDescribeTool,
+    },
+    {
+      name: 'activate_tools',
+      description:
+        'Dynamically register specific tools by name, regardless of current base tier. ' +
+        'Use after search_tools to enable exactly the tools you need. ' +
+        'In search-tier sessions this is usually enough; you do not need boost_profile just to use a few exact tools. ' +
+        'Activated tools appear in the tool list immediately. ' +
+        'If tools do not appear after activation, use call_tool to invoke them directly.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          names: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Array of tool names to activate (from search_tools results)',
+          },
+        },
+        required: ['names'],
+      },
+      handler: handleActivateTools,
+    },
+    {
+      name: 'deactivate_tools',
       description:
         'Remove previously activated tools to free context. ' +
         'Only affects tools added via activate_tools, not base profile tools.',
       inputSchema: {
-        names: z.array(z.string()).describe('Array of tool names to deactivate'),
-      } as unknown as Record<string, z.ZodAny>,
+        type: 'object',
+        properties: {
+          names: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Array of tool names to deactivate',
+          },
+        },
+        required: ['names'],
+      },
+      handler: handleDeactivateTools,
     },
-    async (args: Record<string, unknown>) => {
-      try {
-        return await handleDeactivateTools(ctx, args);
-      } catch (error) {
-        logger.error('deactivate_tools failed', error);
-        return asErrorResponse(error);
-      }
-    }
-  );
-
-  ctx.server.registerTool(
-    'activate_domain',
     {
+      name: 'activate_domain',
       description:
         `Activate all tools in a domain at once. ` +
-        `Domains: ${[...ALL_DOMAINS].join(', ')}. ` +
-        `Use extensions_reload first to include external plugin/workflow domains.`,
+        `Domains: ${[...getAllDomains()].join(', ')}. ` +
+        `Use reload_extensions first to include external plugin/workflow domains.`,
       inputSchema: {
-        domain: z.string().describe('Domain name to activate (e.g. "debugger", "network")'),
-      } as unknown as Record<string, z.ZodAny>,
+        type: 'object',
+        properties: {
+          domain: {
+            type: 'string',
+            description: 'Domain name to activate (e.g. "debugger", "network")',
+          },
+          ttlMinutes: {
+            type: 'number',
+            description: 'Auto-deactivate after N minutes (default: 30, set 0 for no expiry)',
+          },
+        },
+        required: ['domain'],
+      },
+      handler: handleActivateDomain,
     },
-    async (args: Record<string, unknown>) => {
-      try {
-        return await handleActivateDomain(ctx, args);
-      } catch (error) {
-        logger.error('activate_domain failed', error);
-        return asErrorResponse(error);
-      }
-    }
-  );
-
-  ctx.server.registerTool(
-    'extensions_list',
     {
+      name: 'call_tool',
       description:
-        'List dynamically loaded extensions from plugins/workflows directories. ' +
-        'Shows loaded plugins, extension workflows, extension tools, and active roots.',
+        'Execute an already-active tool by name. ' +
+        'Use this when activate_tools/activate_domain registered a tool but your client did not refresh its tool list. ' +
+        'Does not auto-activate inactive tools.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            description: 'The tool name to execute (from search_tools or describe_tool results)',
+          },
+          args: {
+            type: 'object',
+            description: 'Arguments object to pass to the tool',
+            additionalProperties: true,
+          },
+        },
+        required: ['name'],
+      },
+      handler: handleCallTool,
     },
-    async () => {
-      try {
-        return await handleExtensionsList(ctx);
-      } catch (error) {
-        logger.error('extensions_list failed', error);
-        return asErrorResponse(error);
-      }
-    }
-  );
+  ];
+}
 
-  ctx.server.registerTool(
-    'extensions_reload',
-    {
-      description:
-        'Reload external extensions from plugins/ and workflows/ (or MCP_PLUGIN_ROOTS/MCP_WORKFLOW_ROOTS). ' +
-        'Dynamically registers extension tools and refreshes tool list.',
-    },
-    async () => {
-      try {
-        return await handleExtensionsReload(ctx);
-      } catch (error) {
-        logger.error('extensions_reload failed', error);
-        return asErrorResponse(error);
-      }
-    }
-  );
+// ── registration ──
+
+export function registerSearchMetaTools(ctx: MCPServerContext): void {
+  const defs = buildMetaToolDefinitions(ctx);
+
+  for (const def of defs) {
+    const shape = buildZodShape(def.inputSchema);
+
+    ctx.server.registerTool(
+      def.name,
+      {
+        description: def.description,
+        inputSchema: shape as Record<string, z.ZodAny>,
+      },
+      async (args: Record<string, unknown>) => {
+        try {
+          return await def.handler(ctx, args);
+        } catch (error) {
+          logger.error(`${def.name} failed`, error);
+          return asErrorResponse(error);
+        }
+      },
+    );
+
+    // Populate metaToolsByName for describe_tool lookups (single source)
+    ctx.metaToolsByName.set(def.name, {
+      name: def.name,
+      description: def.description.split('\n')[0] || def.description,
+      inputSchema: def.inputSchema as Tool['inputSchema'],
+    });
+  }
 }

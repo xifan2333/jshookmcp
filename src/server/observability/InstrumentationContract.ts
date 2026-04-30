@@ -6,7 +6,7 @@
  * default until a real exporter is configured.
  */
 
-/* ---------- Types ---------- */
+// ── Types ──
 
 export type MetricType = 'counter' | 'gauge' | 'histogram';
 
@@ -17,20 +17,15 @@ export interface SpanLike {
   addEvent(name: string, attrs?: Record<string, unknown>): void;
 }
 
-/* ---------- Contract ---------- */
+// ── Contract ──
 
 export interface InstrumentationContract {
   startSpan(name: string, attrs?: Record<string, unknown>): SpanLike;
-  emitMetric(
-    name: string,
-    value: number,
-    type: MetricType,
-    attrs?: Record<string, unknown>,
-  ): void;
+  emitMetric(name: string, value: number, type: MetricType, attrs?: Record<string, unknown>): void;
   flush?(): Promise<void>;
 }
 
-/* ---------- Well-known names ---------- */
+// ── Well-known names ──
 
 export const SpanNames = {
   toolExecute: 'tool.execute',
@@ -55,20 +50,29 @@ export const MetricNames = {
   pluginActiveTotal: 'plugin_active_total',
 } as const;
 
-/* ---------- No-op implementation ---------- */
+// ── No-op implementation ──
 
 export class NoopInstrumentation implements InstrumentationContract {
-  startSpan(name: string): SpanLike {
+  startSpan(name: string, _attrs?: Record<string, unknown>): SpanLike {
     const startTime = Date.now();
     return {
       name,
       startTime,
-      end() { /* no-op */ },
-      addEvent() { /* no-op */ },
+      end() {
+        /* no-op */
+      },
+      addEvent() {
+        /* no-op */
+      },
     };
   }
 
-  emitMetric(): void {
+  emitMetric(
+    _name: string,
+    _value: number,
+    _type: MetricType,
+    _attrs?: Record<string, unknown>,
+  ): void {
     /* no-op */
   }
 }

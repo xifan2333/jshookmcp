@@ -1,8 +1,9 @@
 import { existsSync } from 'fs';
-import puppeteer, { Browser, Page, LaunchOptions } from 'rebrowser-puppeteer-core';
+import { launch, type Browser, type Page, type LaunchOptions } from 'rebrowser-puppeteer-core';
 import { logger } from '@utils/logger';
 import { findBrowserExecutable } from '@utils/browserExecutable';
-import { CaptchaDetector, CaptchaDetectionResult } from '@modules/captcha/CaptchaDetector';
+import { CaptchaDetector, type CaptchaDetectionResult } from '@modules/captcha/CaptchaDetector';
+import { determineCaptchaResolution } from '@modules/captcha/CaptchaPolicy';
 
 type PermissionQueryInput = Parameters<Permissions['query']>[0];
 
@@ -60,10 +61,16 @@ export class BrowserModeManager {
   private browser: Browser | null = null;
   private currentPage: Page | null = null;
   private isHeadless: boolean = true;
+  private isClosing = false;
+  private launchPromise?: Promise<Browser>;
   private config: Required<BrowserModeConfig>;
   private captchaDetector: CaptchaDetector;
   private launchOptions: LaunchOptions;
+  /** PID of the Chrome child process launched by puppeteer, used for force-kill fallback. */
+  private chromePid: number | null = null;
+  private static readonly BROWSER_CLOSE_TIMEOUT_MS = 5000;
   private sessionData: {
+    origin?: string;
     cookies?: Awaited<ReturnType<Page['cookies']>>;
     localStorage?: Record<string, string>;
     sessionStorage?: Record<string, string>;
@@ -84,6 +91,31 @@ export class BrowserModeManager {
   }
 
   async launch(): Promise<Browser> {
+    if (this.browser?.isConnected()) {
+      return this.browser;
+    }
+
+    if (this.isClosing) {
+      throw new Error('Cannot launch browser while closing');
+    }
+
+    if (this.launchPromise) {
+      return this.launchPromise;
+    }
+
+    const launchPromise = this.doLaunch();
+    this.launchPromise = launchPromise;
+
+    try {
+      return await launchPromise;
+    } finally {
+      if (this.launchPromise === launchPromise) {
+        this.launchPromise = undefined;
+      }
+    }
+  }
+
+  private async doLaunch(): Promise<Browser> {
     const headlessMode = this.isHeadless;
     const executablePath = this.resolveExecutablePath();
     logger.info(`Launching browser (${headlessMode ? 'headless' : 'headed'} mode)...`);
@@ -105,7 +137,22 @@ export class BrowserModeManager {
       options.executablePath = executablePath;
     }
 
-    this.browser = await puppeteer.launch(options);
+    const browser = await launch(options);
+    const pid = browser.process()?.pid ?? null;
+
+    if (this.isClosing) {
+      await browser.close().catch((error) => {
+        logger.warn('Failed to close browser launched during shutdown', error);
+        BrowserModeManager.forceKillPid(pid);
+      });
+      throw new Error('Browser launch aborted because close was requested');
+    }
+
+    this.browser = browser;
+    this.chromePid = pid;
+    if (pid) {
+      logger.debug(`Chrome child process PID: ${pid}`);
+    }
 
     logger.info('Browser launched successfully');
 
@@ -120,7 +167,7 @@ export class BrowserModeManager {
       }
       throw new Error(
         `Configured browser executable was not found: ${configuredPath}. ` +
-          'Set a valid executablePath or configure CHROME_PATH / PUPPETEER_EXECUTABLE_PATH / BROWSER_EXECUTABLE_PATH.'
+          'Set a valid executablePath or configure CHROME_PATH / PUPPETEER_EXECUTABLE_PATH / BROWSER_EXECUTABLE_PATH.',
       );
     }
 
@@ -130,17 +177,15 @@ export class BrowserModeManager {
     }
 
     logger.info(
-      'No explicit browser executable configured. Falling back to Puppeteer-managed browser resolution.'
+      'No explicit browser executable configured. Falling back to Puppeteer-managed browser resolution.',
     );
     return undefined;
   }
 
   async newPage(): Promise<Page> {
-    if (!this.browser) {
-      await this.launch();
-    }
+    const browser = this.browser?.isConnected() ? this.browser : await this.launch();
 
-    const page = await this.browser!.newPage();
+    const page = await browser.newPage();
     this.currentPage = page;
 
     await this.injectAntiDetectionScripts(page);
@@ -150,6 +195,36 @@ export class BrowserModeManager {
     }
 
     return page;
+  }
+
+  private async finalizeClose(): Promise<void> {
+    try {
+      const browser = this.browser;
+      const pid = this.chromePid;
+      this.browser = null;
+      this.currentPage = null;
+      this.chromePid = null;
+
+      if (browser) {
+        try {
+          await Promise.race([
+            browser.close(),
+            new Promise<never>((_, reject) =>
+              setTimeout(
+                () => reject(new Error('browser.close() timed out')),
+                BrowserModeManager.BROWSER_CLOSE_TIMEOUT_MS,
+              ),
+            ),
+          ]);
+          logger.info('Browser closed');
+        } catch (error) {
+          logger.warn('browser.close() failed or timed out, attempting force-kill:', error);
+          BrowserModeManager.forceKillPid(pid);
+        }
+      }
+    } finally {
+      this.isClosing = false;
+    }
   }
 
   async goto(url: string, page?: Page): Promise<Page> {
@@ -171,36 +246,64 @@ export class BrowserModeManager {
   }
 
   async checkAndHandleCaptcha(page: Page, originalUrl: string): Promise<void> {
-    const captchaResult = await this.captchaDetector.detect(page);
+    const captchaAssessment = await this.captchaDetector.assess(page);
+    const resolution = determineCaptchaResolution(captchaAssessment, {
+      autoDetectCaptcha: this.config.autoDetectCaptcha,
+      autoSwitchHeadless: this.config.autoSwitchHeadless,
+      isHeadless: this.isHeadless,
+    });
 
-    if (captchaResult.detected) {
+    if (captchaAssessment.candidates.length > 0) {
       logger.warn(
-        `CAPTCHA detected (type: ${captchaResult.type}, confidence: ${captchaResult.confidence}%)`
+        `CAPTCHA assessment candidates: ${captchaAssessment.candidates
+          .map((candidate) => `${candidate.type}@${candidate.source}(${candidate.confidence}%)`)
+          .join(', ')}`,
       );
+    }
 
-      if (captchaResult.vendor) {
-        logger.warn(`CAPTCHA vendor detected: ${captchaResult.vendor}`);
-      }
+    if (resolution.action === 'ignore') {
+      return;
+    }
 
-      if (this.config.autoSwitchHeadless && this.isHeadless) {
-        await this.switchToHeaded(page, originalUrl, captchaResult);
-      } else {
-        logger.info('Waiting for manual CAPTCHA completion in current browser mode');
-        await this.captchaDetector.waitForCompletion(page, this.config.captchaTimeout);
-      }
+    if (resolution.action === 'ask_ai' || resolution.action === 'observe') {
+      logger.info(`CAPTCHA auto-handling skipped: ${resolution.reason}`);
+      return;
+    }
+
+    const captchaResult: CaptchaDetectionResult = captchaAssessment.primaryDetection;
+    logger.warn(
+      `CAPTCHA detected (type: ${captchaResult.type}, confidence: ${captchaResult.confidence}%)`,
+    );
+
+    if (captchaResult.providerHint) {
+      logger.warn(`CAPTCHA provider hint: ${captchaResult.providerHint}`);
+    }
+
+    if (resolution.action === 'switch_to_headed') {
+      await this.switchToHeaded(page, originalUrl, captchaResult);
+    } else {
+      logger.info(`Waiting for manual CAPTCHA completion: ${resolution.reason}`);
+      await this.captchaDetector.waitForCompletion(page, this.config.captchaTimeout);
     }
   }
 
   private async switchToHeaded(
     currentPage: Page,
     url: string,
-    captchaInfo: CaptchaDetectionResult
+    captchaInfo: CaptchaDetectionResult,
   ): Promise<void> {
     logger.info('Switching browser to headed mode for manual CAPTCHA solving');
 
     await this.saveSessionData(currentPage);
 
-    await this.browser?.close();
+    const oldPid = this.chromePid;
+    try {
+      await this.browser?.close();
+    } catch (error) {
+      logger.warn('Failed to close old browser during mode switch:', error);
+      BrowserModeManager.forceKillPid(oldPid);
+    }
+    this.chromePid = null;
 
     this.isHeadless = false;
     await this.launch();
@@ -209,11 +312,20 @@ export class BrowserModeManager {
 
     await newPage.goto(url, { waitUntil: 'networkidle2' });
 
+    // Restore session storage data after mode switch to preserve login state
+    await this.restoreSessionData(newPage);
+
+    // Reload page so the app reads restored storage data (important for SPAs)
+    // Only reload if we actually restored data
+    if (this.sessionData.localStorage || this.sessionData.sessionStorage) {
+      await newPage.reload({ waitUntil: 'networkidle2' });
+    }
+
     this.showCaptchaPrompt(captchaInfo);
 
     const completed = await this.captchaDetector.waitForCompletion(
       newPage,
-      this.config.captchaTimeout
+      this.config.captchaTimeout,
     );
 
     if (completed) {
@@ -235,7 +347,7 @@ export class BrowserModeManager {
       'CAPTCHA detected. Please solve it manually.',
       '='.repeat(60),
       `Type: ${captchaInfo.type}`,
-      ...(captchaInfo.vendor ? [`Vendor: ${captchaInfo.vendor}`] : []),
+      ...(captchaInfo.providerHint ? [`Provider hint: ${captchaInfo.providerHint}`] : []),
       `Confidence: ${captchaInfo.confidence}%`,
       '',
       'Please:',
@@ -253,7 +365,14 @@ export class BrowserModeManager {
   }
 
   private async saveSessionData(page: Page): Promise<void> {
+    // Clear previous session data to prevent cross-session leakage
+    this.sessionData = {};
+
     try {
+      // Store origin for security verification during restore
+      const url = page.url();
+      this.sessionData.origin = url !== 'about:blank' ? new URL(url).origin : undefined;
+
       this.sessionData.cookies = await page.cookies();
 
       const storageData = await page.evaluate(() => {
@@ -283,6 +402,46 @@ export class BrowserModeManager {
       logger.info('Session data captured before browser mode switch');
     } catch (error) {
       logger.error('Failed to capture session data before mode switch', error);
+    }
+  }
+
+  private async restoreSessionData(page: Page): Promise<void> {
+    try {
+      // Security check: verify origin matches to prevent cross-origin data leakage
+      const currentUrl = page.url();
+      const currentOrigin = currentUrl !== 'about:blank' ? new URL(currentUrl).origin : undefined;
+
+      if (this.sessionData.origin && currentOrigin && this.sessionData.origin !== currentOrigin) {
+        logger.warn(
+          `Origin mismatch: session data from ${this.sessionData.origin} cannot be restored to ${currentOrigin}. ` +
+            'This prevents cross-origin data leakage.',
+        );
+        return;
+      }
+
+      if (this.sessionData.localStorage || this.sessionData.sessionStorage) {
+        await page.evaluate(
+          (data) => {
+            if (data.local) {
+              for (const [key, value] of Object.entries(data.local)) {
+                localStorage.setItem(key, value);
+              }
+            }
+            if (data.session) {
+              for (const [key, value] of Object.entries(data.session)) {
+                sessionStorage.setItem(key, value);
+              }
+            }
+          },
+          {
+            local: this.sessionData.localStorage,
+            session: this.sessionData.sessionStorage,
+          },
+        );
+        logger.info('Session storage data restored');
+      }
+    } catch (error) {
+      logger.error('Failed to restore session storage data', error);
     }
   }
 
@@ -384,12 +543,22 @@ export class BrowserModeManager {
   }
 
   async close(): Promise<void> {
-    if (this.browser) {
-      await this.browser.close();
-      this.browser = null;
-      this.currentPage = null;
-      logger.info('Browser closed');
+    // Clear session data to prevent cross-session data leakage
+    this.sessionData = {};
+
+    this.isClosing = true;
+
+    const pendingLaunch = this.launchPromise;
+    if (pendingLaunch) {
+      void pendingLaunch
+        .catch(() => undefined)
+        .finally(() => {
+          void this.finalizeClose();
+        });
+      return;
     }
+
+    await this.finalizeClose();
   }
 
   getBrowser(): Browser | null {
@@ -402,5 +571,24 @@ export class BrowserModeManager {
 
   isHeadlessMode(): boolean {
     return this.isHeadless;
+  }
+
+  /** Get the tracked Chrome child process PID. */
+  getChromePid(): number | null {
+    return this.chromePid;
+  }
+
+  /** Force-kill a process by PID. Safe to call with null/invalid PIDs. */
+  static forceKillPid(pid: number | null): void {
+    if (!pid) return;
+    try {
+      process.kill(pid, 'SIGKILL');
+      logger.info(`Force-killed Chrome process PID ${pid}`);
+    } catch (error) {
+      // ESRCH = process already exited, which is fine
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+        logger.warn(`Failed to force-kill Chrome PID ${pid}:`, error);
+      }
+    }
   }
 }

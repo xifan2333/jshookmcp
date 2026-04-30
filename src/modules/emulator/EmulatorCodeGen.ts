@@ -1,9 +1,13 @@
-import type { DetectedEnvironmentVariables, MissingAPI, EmulationCode } from '@internal-types/index';
+import type {
+  DetectedEnvironmentVariables,
+  MissingAPI,
+  EmulationCode,
+} from '@internal-types/index';
 
 export function generateEmulationCode(
   manifest: Record<string, unknown>,
   targetRuntime: 'nodejs' | 'python' | 'both',
-  includeComments: boolean
+  includeComments: boolean,
 ): EmulationCode {
   let nodejs = '';
   let python = '';
@@ -21,7 +25,7 @@ export function generateEmulationCode(
 
 export function generateNodeJSCode(
   manifest: Record<string, unknown>,
-  includeComments: boolean
+  includeComments: boolean,
 ): string {
   const lines: string[] = [];
 
@@ -146,7 +150,7 @@ export function generateNodeJSCode(
 
 export function generatePythonCode(
   manifest: Record<string, unknown>,
-  includeComments: boolean
+  includeComments: boolean,
 ): string {
   const lines: string[] = [];
 
@@ -326,7 +330,7 @@ export function generatePythonCode(
 }
 
 export function categorizeManifest(
-  manifest: Record<string, unknown>
+  manifest: Record<string, unknown>,
 ): Record<string, Array<[string, unknown]>> {
   const categories: Record<string, Array<[string, unknown]>> = {
     window: [],
@@ -361,10 +365,7 @@ function isFunctionMarker(value: unknown): value is { __type: 'Function' } {
     return false;
   }
 
-  return (
-    '__type' in value &&
-    (value as { __type?: unknown }).__type === 'Function'
-  );
+  return '__type' in value && (value as { __type?: unknown }).__type === 'Function';
 }
 
 export function formatValue(value: unknown): string {
@@ -373,8 +374,7 @@ export function formatValue(value: unknown): string {
 
   const type = typeof value;
   if (type === 'string') {
-    const stringValue = value as string;
-    return `"${stringValue.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"`;
+    return JSON.stringify(value as string);
   }
   if (type === 'number' || type === 'boolean') {
     return String(value);
@@ -464,7 +464,7 @@ export function formatValueForJS(value: unknown, depth = 0): string {
 
 export function generateRecommendations(
   detected: DetectedEnvironmentVariables,
-  missingAPIs: MissingAPI[]
+  missingAPIs: MissingAPI[],
 ): string[] {
   const recommendations: string[] = [];
 

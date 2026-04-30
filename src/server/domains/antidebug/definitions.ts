@@ -1,86 +1,36 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { tool } from '@server/registry/tool-builder';
 
 export const antidebugTools: Tool[] = [
-  {
-    name: 'antidebug_bypass_all',
-    description:
-      'Inject all anti-anti-debug bypass scripts into the current page. Uses evaluateOnNewDocument + evaluate dual injection.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        persistent: {
-          type: 'boolean',
-          description: 'Whether to also inject persistently for future documents (default: true).',
-          default: true,
-        },
-      },
-    },
-  },
-  {
-    name: 'antidebug_bypass_debugger_statement',
-    description:
-      'Bypass debugger-statement based protection by patching Function constructor and monitoring dynamic script insertion.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        mode: {
+  tool('antidebug_bypass', (t) =>
+    t
+      .desc(
+        'Bypass one or more anti-debug protection types. Specify types to apply; omit or use ["all"] to apply all bypasses. Types: all, debugger_statement, timing, stack_trace, console_detect.',
+      )
+      .array(
+        'types',
+        {
           type: 'string',
-          description: 'remove = strip debugger statements, noop = replace with void 0',
-          enum: ['remove', 'noop'],
-          default: 'remove',
+          enum: ['all', 'debugger_statement', 'timing', 'stack_trace', 'console_detect'],
         },
-      },
-    },
-  },
-  {
-    name: 'antidebug_bypass_timing',
-    description:
-      'Bypass timing-based anti-debug checks by stabilizing performance.now / Date.now and console.time APIs.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        maxDrift: {
-          type: 'number',
-          description: 'Maximum logical time drift allowed per call in milliseconds (default: 50).',
-          default: 50,
-        },
-      },
-    },
-  },
-  {
-    name: 'antidebug_bypass_stack_trace',
-    description:
-      'Bypass Error.stack based anti-debug checks by filtering suspicious stack frames and hardening function toString.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        filterPatterns: {
-          type: 'array',
-          description:
-            'Additional stack frame patterns to filter. Defaults include puppeteer/devtools/__puppeteer/CDP.',
-          items: {
-            type: 'string',
-          },
-        },
-      },
-    },
-  },
-  {
-    name: 'antidebug_bypass_console_detect',
-    description:
-      'Bypass console-based devtools detection by wrapping console methods and sanitizing getter-based payloads.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'antidebug_detect_protections',
-    description:
-      'Detect anti-debug protections in the current page and return detected techniques with bypass recommendations.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
+        'Bypass types to apply (default: ["all"])',
+      )
+      .boolean('persistent', 'Inject persistently for future documents', { default: true })
+      .enum('mode', ['remove', 'noop'], 'Debugger statement mode (for debugger_statement type)', {
+        default: 'remove',
+      })
+      .number('maxDrift', 'Max timing drift per call in ms (for timing type)', {
+        default: 50,
+        minimum: 0,
+        maximum: 10000,
+      })
+      .array(
+        'filterPatterns',
+        { type: 'string' },
+        'Additional stack frame patterns to filter (for stack_trace type)',
+      ),
+  ),
+  tool('antidebug_detect_protections', (t) =>
+    t.desc('Detect anti-debug protections in current page with bypass recommendations'),
+  ),
 ];

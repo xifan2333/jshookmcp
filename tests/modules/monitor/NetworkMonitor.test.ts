@@ -16,7 +16,7 @@ import { NetworkMonitor } from '@modules/monitor/NetworkMonitor';
 function createMockSession() {
   const listeners = new Map<string, Set<(payload: any) => void>>();
 
-  const send = vi.fn(async () => ({}));
+  const send = vi.fn(async (..._args: any[]) => ({}));
   const on = vi.fn((event: string, handler: (payload: any) => void) => {
     const group = listeners.get(event) ?? new Set<(payload: any) => void>();
     group.add(handler);
@@ -54,7 +54,12 @@ describe('NetworkMonitor', () => {
 
     emit('Network.requestWillBeSent', {
       requestId: 'req-1',
-      request: { url: 'https://api.example.com/users', method: 'GET', headers: {}, postData: '' },
+      request: {
+        url: 'https://vmoranv.github.io/jshookmcp/api/users',
+        method: 'GET',
+        headers: {},
+        postData: '',
+      },
       timestamp: 1,
       type: 'XHR',
       initiator: { type: 'script' },
@@ -63,7 +68,7 @@ describe('NetworkMonitor', () => {
     emit('Network.responseReceived', {
       requestId: 'req-1',
       response: {
-        url: 'https://api.example.com/users',
+        url: 'https://vmoranv.github.io/jshookmcp/api/users',
         status: 200,
         statusText: 'OK',
         headers: { 'content-type': 'application/json' },
@@ -93,7 +98,11 @@ describe('NetworkMonitor', () => {
 
     emit('Network.requestWillBeSent', {
       requestId: 'req-pending',
-      request: { url: 'https://api.example.com/pending', method: 'GET', headers: {} },
+      request: {
+        url: 'https://vmoranv.github.io/jshookmcp/api/pending',
+        method: 'GET',
+        headers: {},
+      },
       timestamp: 1,
       type: 'XHR',
       initiator: {},
@@ -104,23 +113,25 @@ describe('NetworkMonitor', () => {
 
   it('retrieves response body successfully and handles CDP body errors gracefully', async () => {
     const { session, send, emit } = createMockSession();
-    send.mockImplementation(async (method: string, params?: { requestId: string }) => {
-      if (method === 'Network.enable') return {};
-      if (method === 'Network.getResponseBody' && params?.requestId === 'req-ok') {
-        return { body: 'payload', base64Encoded: false };
-      }
-      if (method === 'Network.getResponseBody' && params?.requestId === 'req-fail') {
-        throw new Error('Body unavailable');
-      }
-      return {};
-    });
+    (send as ReturnType<typeof vi.fn>).mockImplementation(
+      async (method: string, params?: { requestId: string }) => {
+        if (method === 'Network.enable') return {};
+        if (method === 'Network.getResponseBody' && params?.requestId === 'req-ok') {
+          return { body: 'payload', base64Encoded: false };
+        }
+        if (method === 'Network.getResponseBody' && params?.requestId === 'req-fail') {
+          throw new Error('Body unavailable');
+        }
+        return {};
+      },
+    );
 
     const monitor = new NetworkMonitor(session);
     await monitor.enable();
 
     emit('Network.requestWillBeSent', {
       requestId: 'req-ok',
-      request: { url: 'https://api.example.com/ok', method: 'GET', headers: {} },
+      request: { url: 'https://vmoranv.github.io/jshookmcp/api/ok', method: 'GET', headers: {} },
       timestamp: 1,
       type: 'XHR',
       initiator: {},
@@ -128,7 +139,7 @@ describe('NetworkMonitor', () => {
     emit('Network.responseReceived', {
       requestId: 'req-ok',
       response: {
-        url: 'https://api.example.com/ok',
+        url: 'https://vmoranv.github.io/jshookmcp/api/ok',
         status: 200,
         statusText: 'OK',
         headers: {},
@@ -142,7 +153,7 @@ describe('NetworkMonitor', () => {
 
     emit('Network.requestWillBeSent', {
       requestId: 'req-fail',
-      request: { url: 'https://api.example.com/fail', method: 'GET', headers: {} },
+      request: { url: 'https://vmoranv.github.io/jshookmcp/api/fail', method: 'GET', headers: {} },
       timestamp: 3,
       type: 'XHR',
       initiator: {},
@@ -150,7 +161,7 @@ describe('NetworkMonitor', () => {
     emit('Network.responseReceived', {
       requestId: 'req-fail',
       response: {
-        url: 'https://api.example.com/fail',
+        url: 'https://vmoranv.github.io/jshookmcp/api/fail',
         status: 500,
         statusText: 'FAIL',
         headers: {},
@@ -171,29 +182,35 @@ describe('NetworkMonitor', () => {
 
   it('collects JavaScript responses and decodes base64 content', async () => {
     const { session, send, emit } = createMockSession();
-    send.mockImplementation(async (method: string, params?: { requestId: string }) => {
-      if (method === 'Network.enable') return {};
-      if (method === 'Network.getResponseBody' && params?.requestId === 'js-a') {
-        return {
-          body: Buffer.from('console.log("A")').toString('base64'),
-          base64Encoded: true,
-        };
-      }
-      if (method === 'Network.getResponseBody' && params?.requestId === 'js-b') {
-        return {
-          body: 'console.log("B")',
-          base64Encoded: false,
-        };
-      }
-      return {};
-    });
+    (send as ReturnType<typeof vi.fn>).mockImplementation(
+      async (method: string, params?: { requestId: string }) => {
+        if (method === 'Network.enable') return {};
+        if (method === 'Network.getResponseBody' && params?.requestId === 'js-a') {
+          return {
+            body: Buffer.from('console.log("A")').toString('base64'),
+            base64Encoded: true,
+          };
+        }
+        if (method === 'Network.getResponseBody' && params?.requestId === 'js-b') {
+          return {
+            body: 'console.log("B")',
+            base64Encoded: false,
+          };
+        }
+        return {};
+      },
+    );
 
     const monitor = new NetworkMonitor(session);
     await monitor.enable();
 
     emit('Network.requestWillBeSent', {
       requestId: 'js-a',
-      request: { url: 'https://cdn.example.com/app.js', method: 'GET', headers: {} },
+      request: {
+        url: 'https://vmoranv.github.io/jshookmcp/cdn/app.js',
+        method: 'GET',
+        headers: {},
+      },
       timestamp: 1,
       type: 'Script',
       initiator: {},
@@ -201,7 +218,7 @@ describe('NetworkMonitor', () => {
     emit('Network.responseReceived', {
       requestId: 'js-a',
       response: {
-        url: 'https://cdn.example.com/app.js',
+        url: 'https://vmoranv.github.io/jshookmcp/cdn/app.js',
         status: 200,
         statusText: 'OK',
         headers: {},
@@ -215,7 +232,11 @@ describe('NetworkMonitor', () => {
 
     emit('Network.requestWillBeSent', {
       requestId: 'js-b',
-      request: { url: 'https://cdn.example.com/chunk.js?v=1', method: 'GET', headers: {} },
+      request: {
+        url: 'https://vmoranv.github.io/jshookmcp/cdn/chunk.js?v=1',
+        method: 'GET',
+        headers: {},
+      },
       timestamp: 3,
       type: 'Script',
       initiator: {},
@@ -223,7 +244,7 @@ describe('NetworkMonitor', () => {
     emit('Network.responseReceived', {
       requestId: 'js-b',
       response: {
-        url: 'https://cdn.example.com/chunk.js?v=1',
+        url: 'https://vmoranv.github.io/jshookmcp/cdn/chunk.js?v=1',
         status: 200,
         statusText: 'OK',
         headers: {},
@@ -241,9 +262,76 @@ describe('NetworkMonitor', () => {
     expect(jsResponses[1]!.content).toContain('console.log("B")');
   });
 
+  it('fetches JavaScript response bodies concurrently in batches', async () => {
+    const pendingResolvers = new Map<string, () => void>();
+    const { session, send, emit } = createMockSession();
+    (send as ReturnType<typeof vi.fn>).mockImplementation(
+      (method: string, params?: { requestId: string }) => {
+        if (method === 'Network.enable') return Promise.resolve({});
+        if (method === 'Network.getResponseBody' && params?.requestId) {
+          return new Promise((resolve) => {
+            pendingResolvers.set(params.requestId, () =>
+              resolve({
+                body: `console.log("${params.requestId}")`,
+                base64Encoded: false,
+              }),
+            );
+          });
+        }
+        return Promise.resolve({});
+      },
+    );
+
+    const monitor = new NetworkMonitor(session);
+    await monitor.enable();
+
+    for (const requestId of ['js-a', 'js-b']) {
+      emit('Network.requestWillBeSent', {
+        requestId,
+        request: {
+          url: `https://vmoranv.github.io/jshookmcp/cdn/${requestId}.js`,
+          method: 'GET',
+          headers: {},
+        },
+        timestamp: 1,
+        type: 'Script',
+        initiator: {},
+      });
+      emit('Network.responseReceived', {
+        requestId,
+        response: {
+          url: `https://vmoranv.github.io/jshookmcp/cdn/${requestId}.js`,
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          mimeType: 'application/javascript',
+          fromDiskCache: false,
+          fromServiceWorker: false,
+          timing: {},
+        },
+        timestamp: 2,
+      });
+    }
+
+    const responsesPromise = monitor.getAllJavaScriptResponses();
+    await Promise.resolve();
+
+    expect(
+      (send as ReturnType<typeof vi.fn>).mock.calls.filter(
+        ([method]) => method === 'Network.getResponseBody',
+      ),
+    ).toHaveLength(2);
+
+    pendingResolvers.get('js-a')?.();
+    pendingResolvers.get('js-b')?.();
+
+    const responses = await responsesPromise;
+    expect(responses).toHaveLength(2);
+  });
+
   it('clears and resets injected interceptor buffers with robust fallbacks', async () => {
     const { session, send } = createMockSession();
-    send
+    (send as ReturnType<typeof vi.fn>)
       .mockResolvedValueOnce({
         result: {
           value: {
@@ -268,8 +356,8 @@ describe('NetworkMonitor', () => {
     expect(cleared).toEqual({ xhrCleared: 3, fetchCleared: 5 });
     expect(reset).toEqual({ xhrReset: true, fetchReset: true });
 
-    send.mockRejectedValueOnce(new Error('runtime failed'));
-    send.mockRejectedValueOnce(new Error('runtime failed'));
+    (send as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('runtime failed'));
+    (send as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('runtime failed'));
 
     await expect(monitor.clearInjectedBuffers()).resolves.toEqual({
       xhrCleared: 0,

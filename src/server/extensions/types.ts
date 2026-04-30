@@ -1,7 +1,28 @@
 import type { RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import type { PluginContract, PluginLifecycleContext, PluginState } from '@server/plugins/PluginContract';
+import type {
+  ExtensionBuilder,
+  PluginLifecycleContext,
+  PluginState,
+} from '@server/plugins/PluginContract';
 import type { WorkflowContract } from '@server/workflows/WorkflowContract';
+
+export const INSTALLED_EXTENSION_METADATA_FILENAME = '.jshook-install.json';
+
+export interface InstalledExtensionMetadata {
+  version: 1;
+  kind: 'plugin' | 'workflow';
+  slug: string;
+  id: string;
+  source: {
+    type: string;
+    repo: string;
+    ref: string;
+    commit: string;
+    subpath: string;
+    entry: string;
+  };
+}
 
 export interface ExtensionToolRecord {
   name: string;
@@ -19,13 +40,15 @@ export interface ExtensionPluginRecord {
   id: string;
   name: string;
   source: string;
+  author?: string;
+  sourceRepo?: string;
   domains: string[];
   workflows: string[];
   tools: string[];
 }
 
 export interface ExtensionPluginRuntimeRecord {
-  plugin: PluginContract;
+  plugin: ExtensionBuilder;
   lifecycleContext: PluginLifecycleContext;
   state: PluginState;
   source: string;
@@ -34,6 +57,7 @@ export interface ExtensionPluginRuntimeRecord {
 export interface ExtensionWorkflowRuntimeRecord {
   workflow: WorkflowContract;
   source: string;
+  route?: WorkflowContract['route'];
 }
 
 export interface ExtensionWorkflowRecord {
@@ -44,6 +68,7 @@ export interface ExtensionWorkflowRecord {
   tags?: string[];
   timeoutMs?: number;
   defaultMaxConcurrency?: number;
+  route?: WorkflowContract['route'];
 }
 
 export interface ExtensionListResult {

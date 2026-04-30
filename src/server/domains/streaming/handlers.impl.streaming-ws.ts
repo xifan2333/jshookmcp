@@ -1,3 +1,8 @@
+/**
+ * Legacy compatibility WebSocket handler retained for direct imports/tests.
+ *
+ * Current runtime wiring uses handlers.impl.core.ts + handlers/ws-handlers.ts.
+ */
 import { logger } from '@utils/logger';
 import { RingBuffer } from '@utils/RingBuffer';
 import type {
@@ -9,6 +14,7 @@ import type {
   WsMonitorListeners,
 } from '@server/domains/streaming/handlers.impl.streaming-base';
 import { StreamingToolHandlersBase } from '@server/domains/streaming/handlers.impl.streaming-base';
+import { WS_PAYLOAD_PREVIEW_LIMIT, WS_PAYLOAD_SAMPLE_LIMIT } from '@src/constants';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -35,28 +41,40 @@ export class StreamingToolHandlersWs extends StreamingToolHandlersBase {
     if (this.wsSession && this.wsListeners) {
       try {
         this.wsSession.off('Network.webSocketCreated', this.wsListeners.created);
-      } catch (e) { logger.debug('[ws-teardown] Failed to remove webSocketCreated listener', e); }
+      } catch (e) {
+        logger.debug('[ws-teardown] Failed to remove webSocketCreated listener', e);
+      }
       try {
         this.wsSession.off('Network.webSocketClosed', this.wsListeners.closed);
-      } catch (e) { logger.debug('[ws-teardown] Failed to remove webSocketClosed listener', e); }
+      } catch (e) {
+        logger.debug('[ws-teardown] Failed to remove webSocketClosed listener', e);
+      }
       try {
         this.wsSession.off(
           'Network.webSocketHandshakeResponseReceived',
-          this.wsListeners.handshake
+          this.wsListeners.handshake,
         );
-      } catch (e) { logger.debug('[ws-teardown] Failed to remove handshakeResponseReceived listener', e); }
+      } catch (e) {
+        logger.debug('[ws-teardown] Failed to remove handshakeResponseReceived listener', e);
+      }
       try {
         this.wsSession.off('Network.webSocketFrameSent', this.wsListeners.frameSent);
-      } catch (e) { logger.debug('[ws-teardown] Failed to remove webSocketFrameSent listener', e); }
+      } catch (e) {
+        logger.debug('[ws-teardown] Failed to remove webSocketFrameSent listener', e);
+      }
       try {
         this.wsSession.off('Network.webSocketFrameReceived', this.wsListeners.frameReceived);
-      } catch (e) { logger.debug('[ws-teardown] Failed to remove webSocketFrameReceived listener', e); }
+      } catch (e) {
+        logger.debug('[ws-teardown] Failed to remove webSocketFrameReceived listener', e);
+      }
     }
 
     if (this.wsSession) {
       try {
         await this.wsSession.detach();
-      } catch (e) { logger.debug('[ws-teardown] Failed to detach CDP session', e); }
+      } catch (e) {
+        logger.debug('[ws-teardown] Failed to detach CDP session', e);
+      }
     }
 
     this.wsSession = null;
@@ -71,7 +89,7 @@ export class StreamingToolHandlersWs extends StreamingToolHandlersBase {
 
     const tracked = this.wsConnections.get(requestId);
     if (!tracked) {
-      // If URL filter is enabled, skip unknown connections that were not tracked on created event.
+      // Skip untracked connections when URL filter active
       if (this.wsConfig.urlFilter) {
         return;
       }
@@ -101,8 +119,8 @@ export class StreamingToolHandlersWs extends StreamingToolHandlersBase {
     const opcode = getNumberField(response, 'opcode') ?? -1;
     const payloadData = getStringField(response, 'payloadData') ?? '';
 
-    const payloadPreviewLimit = 200;
-    const payloadSampleLimit = 2000;
+    const payloadPreviewLimit = WS_PAYLOAD_PREVIEW_LIMIT;
+    const payloadSampleLimit = WS_PAYLOAD_SAMPLE_LIMIT;
 
     const payloadPreview =
       payloadData.length > payloadPreviewLimit
@@ -276,7 +294,7 @@ export class StreamingToolHandlersWs extends StreamingToolHandlersBase {
       summary: {
         trackedConnections: connections.length,
         activeConnections: connections.filter(
-          (c) => c.status === 'open' || c.status === 'connecting'
+          (c) => c.status === 'open' || c.status === 'connecting',
         ).length,
         closedConnections: connections.filter((c) => c.status === 'closed').length,
         totalFrames: stats.total,
@@ -322,12 +340,11 @@ export class StreamingToolHandlersWs extends StreamingToolHandlersBase {
       payloadFilter = compiled.regex;
     }
 
-    const filtered = this.wsFrameOrder.toArray()
+    const filtered = this.wsFrameOrder
+      .toArray()
       .map((entry) => entry.frame)
       .filter((frame) => (direction === 'all' ? true : frame.direction === direction))
-      .filter((frame) =>
-        payloadFilter ? payloadFilter.test(frame.payloadSample) : true
-      );
+      .filter((frame) => (payloadFilter ? payloadFilter.test(frame.payloadSample) : true));
 
     const pageItems = filtered.slice(offset, offset + limit).map((frame) => ({
       requestId: frame.requestId,
@@ -352,10 +369,7 @@ export class StreamingToolHandlersWs extends StreamingToolHandlersBase {
         returned: pageItems.length,
         totalAfterFilter: filtered.length,
         hasMore: offset + pageItems.length < filtered.length,
-        nextOffset:
-          offset + pageItems.length < filtered.length
-            ? offset + pageItems.length
-            : null,
+        nextOffset: offset + pageItems.length < filtered.length ? offset + pageItems.length : null,
       },
       frames: pageItems,
     });
@@ -363,7 +377,7 @@ export class StreamingToolHandlersWs extends StreamingToolHandlersBase {
 
   async handleWsGetConnections(_args: Record<string, unknown>): Promise<TextToolResponse> {
     const connections = Array.from(this.wsConnections.values())
-      .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
+      .toSorted((a, b) => a.createdTimestamp - b.createdTimestamp)
       .map((conn) => ({
         requestId: conn.requestId,
         url: conn.url,
@@ -378,5 +392,4 @@ export class StreamingToolHandlersWs extends StreamingToolHandlersBase {
       connections,
     });
   }
-
 }

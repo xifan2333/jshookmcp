@@ -1,5 +1,6 @@
 import { logger } from '@utils/logger';
 import { PrerequisiteError } from '@errors/PrerequisiteError';
+import { DEBUGGER_WAIT_FOR_PAUSED_TIMEOUT_MS } from '@src/constants';
 import type { PausedState } from '@modules/debugger/DebuggerManager.impl.core.class';
 
 type PauseOnExceptionsState = 'none' | 'uncaught' | 'all';
@@ -34,7 +35,7 @@ function asExecutionCoreContext(ctx: unknown): ExecutionCoreContext {
 
 export async function setPauseOnExceptionsCore(
   ctx: unknown,
-  state: PauseOnExceptionsState
+  state: PauseOnExceptionsState,
 ): Promise<void> {
   const coreCtx = asExecutionCoreContext(ctx);
 
@@ -84,6 +85,16 @@ export async function resumeCore(ctx: unknown): Promise<void> {
     await coreCtx.cdpSession.send('Debugger.resume');
     logger.info('Execution resumed');
   } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    // CDP throws "Can only perform operation while paused" when not paused
+    if (
+      msg.includes('not paused') ||
+      msg.includes('cannot be resumed') ||
+      msg.includes('while paused')
+    ) {
+      logger.warn('Debugger resume skipped: not currently paused');
+      return; // Graceful no-op instead of throwing
+    }
     logger.error('Failed to resume execution:', error);
     throw error;
   }
@@ -147,7 +158,10 @@ export function isPausedCore(ctx: unknown): boolean {
   return coreCtx.pausedState !== null;
 }
 
-export async function waitForPausedCore(ctx: unknown, timeout = 30000): Promise<PausedState> {
+export async function waitForPausedCore(
+  ctx: unknown,
+  timeout = DEBUGGER_WAIT_FOR_PAUSED_TIMEOUT_MS,
+): Promise<PausedState> {
   const coreCtx = asExecutionCoreContext(ctx);
 
   if (!coreCtx.enabled || !coreCtx.cdpSession) {
@@ -180,7 +194,7 @@ export async function evaluateOnCallFrameCore(
     callFrameId: string;
     expression: string;
     returnByValue?: boolean;
-  }
+  },
 ): Promise<EvaluateOnCallFrameValue> {
   const coreCtx = asExecutionCoreContext(ctx);
 

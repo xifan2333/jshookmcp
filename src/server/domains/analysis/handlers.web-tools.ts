@@ -1,19 +1,24 @@
 import { logger } from '@utils/logger';
+import { evaluateWithTimeout } from '@modules/collector/PageController';
 import type { CodeCollector } from '@server/domains/shared/modules';
 import type { ToolArgs, ToolResponse } from '@server/types';
 import { asJsonResponse, asErrorResponse } from '@server/domains/shared/response';
+import { argString, argBool, argNumber } from '@server/domains/shared/parse-args';
+
+const MAX_WEBPACK_MODULES = 100;
 
 export async function runWebpackEnumerate(
   collector: CodeCollector,
-  args: ToolArgs
+  args: ToolArgs,
 ): Promise<ToolResponse> {
-  const searchKeyword = (args.searchKeyword as string | undefined) ?? '';
-  const forceRequireAll = (args.forceRequireAll as boolean | undefined) ?? !!searchKeyword;
-  const maxResults = (args.maxResults as number | undefined) ?? 20;
+  const searchKeyword = argString(args, 'searchKeyword', '');
+  const forceRequireAll = argBool(args, 'forceRequireAll', !!searchKeyword);
+  const maxResults = Math.min(argNumber(args, 'maxResults', 20), MAX_WEBPACK_MODULES);
 
   try {
     const page = await collector.getActivePage();
-    const result = await page.evaluate(
+    const result = await evaluateWithTimeout(
+      page,
       async (opts: { searchKeyword: string; forceRequireAll: boolean; maxResults: number }) => {
         const w = window as unknown as Record<string, unknown>;
 
@@ -25,7 +30,7 @@ export async function runWebpackEnumerate(
 
         // Collect all known module IDs from webpackChunk* / webpackJsonp* arrays
         const chunkKeys = Object.keys(w).filter(
-          (k) => k.startsWith('webpackChunk') || k.startsWith('webpackJsonp')
+          (k) => k.startsWith('webpackChunk') || k.startsWith('webpackJsonp'),
         );
 
         const moduleIdSet = new Set<string>();
@@ -57,7 +62,7 @@ export async function runWebpackEnumerate(
         if (!requireFn) {
           for (const key of chunkKeys) {
             const arr = w[key] as unknown as { m?: Record<string, unknown> };
-            if (arr && arr.m && typeof arr.m === 'object') {
+            if (arr?.m && typeof arr.m === 'object') {
               const mods = arr.m;
               requireFn = (id: string) => {
                 try {
@@ -98,7 +103,10 @@ export async function runWebpackEnumerate(
             } catch {
               str = String(mod);
             }
-            if (!opts.searchKeyword || str.toLowerCase().includes(opts.searchKeyword.toLowerCase())) {
+            if (
+              !opts.searchKeyword ||
+              str.toLowerCase().includes(opts.searchKeyword.toLowerCase())
+            ) {
               matches.push({ id, preview: str.slice(0, 600) });
             }
           } catch {
@@ -114,10 +122,12 @@ export async function runWebpackEnumerate(
           matches,
         };
       },
-      { searchKeyword, forceRequireAll, maxResults }
+      { searchKeyword, forceRequireAll, maxResults },
     );
 
-    logger.info(`webpack_enumerate: found ${result.total} modules, ${result.matches.length} matches`);
+    logger.info(
+      `webpack_enumerate: found ${result.total} modules, ${result.matches.length} matches`,
+    );
     return asJsonResponse(result);
   } catch (error) {
     return asErrorResponse(error);
@@ -126,15 +136,16 @@ export async function runWebpackEnumerate(
 
 export async function runSourceMapExtract(
   collector: CodeCollector,
-  args: ToolArgs
+  args: ToolArgs,
 ): Promise<ToolResponse> {
-  const includeContent = (args.includeContent as boolean | undefined) ?? false;
-  const filterPath = (args.filterPath as string | undefined) ?? '';
-  const maxFiles = (args.maxFiles as number | undefined) ?? 50;
+  const includeContent = argBool(args, 'includeContent', false);
+  const filterPath = argString(args, 'filterPath', '');
+  const maxFiles = argNumber(args, 'maxFiles', 50);
 
   try {
     const page = await collector.getActivePage();
-    const result = await page.evaluate(
+    const result = await evaluateWithTimeout(
+      page,
       async (opts: { includeContent: boolean; filterPath: string; maxFiles: number }) => {
         const scriptUrls = Array.from(document.querySelectorAll('script[src]'))
           .map((s) => (s as HTMLScriptElement).src)
@@ -164,10 +175,17 @@ export async function runSourceMapExtract(
         for (const scriptUrl of scriptUrls) {
           if (files.length >= opts.maxFiles) break;
           try {
-            const resp = await fetch(scriptUrl, { cache: 'force-cache' });
-            const text = await resp.text();
+            const ac1 = new AbortController();
+            const t1 = setTimeout(() => ac1.abort(), 10000);
+            let text: string;
+            try {
+              const resp = await fetch(scriptUrl, { cache: 'force-cache', signal: ac1.signal });
+              text = await resp.text();
+            } finally {
+              clearTimeout(t1);
+            }
             const match = text.match(/\/\/# sourceMappingURL=([^\s]+)/);
-            if (!match || !match[1]) continue;
+            if (!match?.[1]) continue;
 
             let mapUrl = match[1].trim();
             if (mapUrl.startsWith('data:')) {
@@ -191,8 +209,15 @@ export async function runSourceMapExtract(
               }
             }
 
-            const mapResp = await fetch(mapUrl);
-            const mapData = (await mapResp.json()) as SourceMapJson;
+            const ac2 = new AbortController();
+            const t2 = setTimeout(() => ac2.abort(), 10000);
+            let mapData: SourceMapJson;
+            try {
+              const mapResp = await fetch(mapUrl, { signal: ac2.signal });
+              mapData = await mapResp.json();
+            } finally {
+              clearTimeout(t2);
+            }
             processMapData(mapData, scriptUrl);
           } catch {
             // skip script
@@ -201,7 +226,7 @@ export async function runSourceMapExtract(
 
         return { total: files.length, files };
       },
-      { includeContent, filterPath, maxFiles }
+      { includeContent, filterPath, maxFiles },
     );
 
     logger.info(`source_map_extract: recovered ${result.total} source files`);

@@ -1,4 +1,5 @@
 import type { CodeCollector } from '@server/domains/shared/modules';
+import { evaluateWithTimeout } from '@modules/collector/PageController';
 
 export type JsonRecord = Record<string, unknown>;
 
@@ -56,19 +57,18 @@ export interface ExtensionTarget {
   url: string;
 }
 
-const VLQ_BASE_SHIFT = 5;
-const VLQ_BASE = 1 << VLQ_BASE_SHIFT;
-const VLQ_BASE_MASK = VLQ_BASE - 1;
-const VLQ_CONTINUATION_BIT = VLQ_BASE;
+const enum VlqConstant {
+  BASE_SHIFT = 5,
+  BASE = 1 << BASE_SHIFT,
+  BASE_MASK = BASE - 1,
+  CONTINUATION_BIT = BASE,
+}
 
-const BASE64_ALPHABET =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 const BASE64_DECODE_MAP: ReadonlyMap<string, number> = new Map(
-  Array.from(BASE64_ALPHABET).map((char, index) => [char, index])
+  Array.from(BASE64_ALPHABET).map((char, index) => [char, index]),
 );
-
-
 
 export class SourcemapToolHandlersParseBase {
   protected collector: CodeCollector;
@@ -79,7 +79,7 @@ export class SourcemapToolHandlersParseBase {
 
   protected async parseSourceMap(
     sourceMapUrl: string,
-    scriptUrl?: string
+    scriptUrl?: string,
   ): Promise<ParsedSourceMapResult> {
     const loaded = await this.loadSourceMap(sourceMapUrl, scriptUrl);
     const mappings = this.decodeMappings(loaded.map.mappings);
@@ -94,9 +94,23 @@ export class SourcemapToolHandlersParseBase {
     };
   }
 
+  protected async parseSourceMapStats(
+    sourceMapUrl: string,
+    scriptUrl?: string,
+  ): Promise<{
+    resolvedUrl: string;
+    map: SourceMapV3;
+    mappingsCount: number;
+    segmentCount: number;
+  }> {
+    const loaded = await this.loadSourceMap(sourceMapUrl, scriptUrl);
+    const { mappingsCount, segmentCount } = this.countMappingsStats(loaded.map.mappings);
+    return { resolvedUrl: loaded.resolvedUrl, map: loaded.map, mappingsCount, segmentCount };
+  }
+
   protected async loadSourceMap(
     sourceMapUrl: string,
-    scriptUrl?: string
+    scriptUrl?: string,
   ): Promise<{ resolvedUrl: string; map: SourceMapV3 }> {
     const resolvedUrl = this.resolveSourceMapUrl(sourceMapUrl, scriptUrl ?? '');
 
@@ -227,6 +241,29 @@ export class SourcemapToolHandlersParseBase {
     return decoded;
   }
 
+  protected countMappingsStats(mappings: string): { mappingsCount: number; segmentCount: number } {
+    if (!mappings) return { mappingsCount: 0, segmentCount: 0 };
+    let mappingsCount = 0;
+    let segmentCount = 0;
+    let inNonEmptyLine = false;
+    for (let i = 0; i < mappings.length; i++) {
+      const ch = mappings[i];
+      if (ch === ';') {
+        if (inNonEmptyLine) mappingsCount++;
+        inNonEmptyLine = false;
+      } else if (ch === ',') {
+        segmentCount++;
+      } else {
+        if (!inNonEmptyLine) {
+          inNonEmptyLine = true;
+          segmentCount++;
+        }
+      }
+    }
+    if (inNonEmptyLine) mappingsCount++;
+    return { mappingsCount, segmentCount };
+  }
+
   protected decodeVlqSegment(segment: string): number[] {
     const values: number[] = [];
     let index = 0;
@@ -248,10 +285,10 @@ export class SourcemapToolHandlersParseBase {
           throw new Error(`Invalid VLQ base64 char "${char}" in segment "${segment}"`);
         }
 
-        continuation = (digit & VLQ_CONTINUATION_BIT) !== 0;
-        const digitValue = digit & VLQ_BASE_MASK;
+        continuation = (digit & VlqConstant.CONTINUATION_BIT) !== 0;
+        const digitValue = digit & VlqConstant.BASE_MASK;
         result += digitValue << shift;
-        shift += VLQ_BASE_SHIFT;
+        shift += VlqConstant.BASE_SHIFT;
       }
 
       values.push(this.fromVlqSigned(result));
@@ -270,40 +307,59 @@ export class SourcemapToolHandlersParseBase {
     // SSRF guard: block protected/reserved network addresses on server-side fetch
     this.validateFetchUrl(resolvedUrl);
 
-    try {
-      const response = await fetch(resolvedUrl);
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    // Server-side fetch with AbortController timeout (10s)
+    {
+      const ac = new AbortController();
+      const t = setTimeout(() => ac.abort(), 10000);
+      try {
+        const response = await fetch(resolvedUrl, { signal: ac.signal });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} ${response.statusText}`);
+        }
+        return await response.text();
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') {
+          throw new Error(`SourceMap fetch timed out after 10s: ${resolvedUrl}`, { cause: err });
+        }
+        // not abort — fall through to browser fallback
+      } finally {
+        clearTimeout(t);
       }
-      return await response.text();
-    } catch {
-      // Fallback: fetch from page context (same-origin, has cookies)
-      const page = await this.collector.getActivePage();
-      const fetched = await page.evaluate(async (url) => {
+    }
+
+    // Fallback: fetch from page context (same-origin, has cookies)
+    const page = await this.collector.getActivePage();
+    const fetched = await evaluateWithTimeout(
+      page,
+      async (url: string): Promise<string> => {
+        const ac = new AbortController();
+        const t = setTimeout(() => ac.abort(), 10000);
         try {
-          const resp = await fetch(url);
+          const resp = await fetch(url, { signal: ac.signal });
           if (!resp.ok) {
             return `__FETCH_ERROR__HTTP ${resp.status} ${resp.statusText}`;
           }
           return await resp.text();
         } catch (error) {
-          const message =
-            error instanceof Error ? error.message : String(error);
+          const message = error instanceof Error ? error.message : String(error);
           return `__FETCH_ERROR__${message}`;
+        } finally {
+          clearTimeout(t);
         }
-      }, resolvedUrl);
+      },
+      resolvedUrl,
+    );
 
-      if (typeof fetched !== 'string') {
-        throw new Error('Failed to fetch SourceMap content');
-      }
-
-      if (fetched.startsWith('__FETCH_ERROR__')) {
-        const message = fetched.slice('__FETCH_ERROR__'.length);
-        throw new Error(message || 'Failed to fetch SourceMap content');
-      }
-
-      return fetched;
+    if (typeof fetched !== 'string') {
+      throw new Error('Failed to fetch SourceMap content');
     }
+
+    if (fetched.startsWith('__FETCH_ERROR__')) {
+      const message = fetched.slice('__FETCH_ERROR__'.length);
+      throw new Error(message || 'Failed to fetch SourceMap content');
+    }
+
+    return fetched;
   }
 
   protected validateFetchUrl(url: string): void {
@@ -322,16 +378,16 @@ export class SourcemapToolHandlersParseBase {
 
     // Block protected/reserved IP ranges
     const blockedPatterns = [
-      /^127\./,                        // loopback IPv4
-      /^10\./,                         // 10.0.0.0/8
-      /^172\.(1[6-9]|2\d|3[01])\./,  // 172.16.0.0/12
-      /^192\.168\./,                   // 192.168.0.0/16
-      /^0\./,                          // 0.0.0.0/8
-      /^169\.254\./,                   // link-local
-      /^\[?::1\]?$/,                   // IPv6 loopback
-      /^\[?fe80:/i,                    // IPv6 link-local
-      /^\[?fc00:/i,                    // IPv6 unique local
-      /^\[?fd/i,                       // IPv6 unique local
+      /^127\./, // loopback IPv4
+      /^10\./, // 10.0.0.0/8
+      /^172\.(1[6-9]|2\d|3[01])\./, // 172.16.0.0/12
+      /^192\.168\./, // 192.168.0.0/16
+      /^0\./, // 0.0.0.0/8
+      /^169\.254\./, // link-local
+      /^\[?::1\]?$/, // IPv6 loopback
+      /^\[?fe80:/i, // IPv6 link-local
+      /^\[?fc00:/i, // IPv6 unique local
+      /^\[?fd/i, // IPv6 unique local
     ];
 
     const blockedHostnames = ['localhost', 'metadata.google.internal', 'metadata'];

@@ -1,24 +1,78 @@
+import { parseJson } from '@tests/server/domains/shared/mock-factories';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const isSsrfTargetMock = vi.fn(async () => false);
-const isPrivateHostMock = vi.fn(() => false);
-const lookupMock = vi.fn();
+const {
+  mockIsSsrfTarget,
+  mockIsPrivateHost,
+  mockIsLoopbackHost,
+  mockIsLoopbackHttpUrl,
+  mockIsLocalSsrfBypassEnabled,
+  mockLookup,
+} = vi.hoisted(() => ({
+  mockIsSsrfTarget: vi.fn(async () => false),
+  mockIsPrivateHost: vi.fn(() => false),
+  mockIsLoopbackHost: vi.fn(() => false),
+  mockIsLoopbackHttpUrl: vi.fn(() => false),
+  mockIsLocalSsrfBypassEnabled: vi.fn(() => false),
+  mockLookup: vi.fn(),
+}));
 
-vi.mock('@src/server/domains/network/replay', () => ({
-  isSsrfTarget: (...args: any[]) => isSsrfTargetMock(...args),
-  isPrivateHost: (...args: any[]) => isPrivateHostMock(...args),
+vi.mock('@src/server/domains/network/ssrf-policy', () => ({
+  isSsrfTarget: mockIsSsrfTarget,
+  isPrivateHost: mockIsPrivateHost,
+  isLoopbackHost: mockIsLoopbackHost,
+  isLoopbackHttpUrl: mockIsLoopbackHttpUrl,
+  isLocalSsrfBypassEnabled: mockIsLocalSsrfBypassEnabled,
 }));
 
 vi.mock('node:dns/promises', () => ({
-  lookup: (...args: any[]) => lookupMock(...args),
+  lookup: mockLookup,
+}));
+
+vi.mock('@src/server/extensions/ExtensionManager', () => ({
+  ensureWorkflowsLoaded: vi.fn(async () => {}),
 }));
 
 import { WorkflowHandlers } from '@server/domains/workflow/handlers';
-import type { WorkflowContract } from '@server/workflows/WorkflowContract';
-import { toolNode } from '@server/workflows/WorkflowContract';
+import {
+  defineWorkflow,
+  toolStep,
+  type WorkflowContract,
+} from '@server/workflows/WorkflowContract';
 
-function parseJson(response: any) {
-  return JSON.parse(response.content[0].text);
+interface PageScriptResponse {
+  success: boolean;
+  error?: string;
+  name?: string;
+  action?: string;
+  description?: string;
+  available?: string[];
+  script?: string;
+  value?: any;
+}
+
+interface ApiProbeResponse {
+  success: boolean;
+  error?: string;
+  probed?: number;
+  results?: Record<string, unknown>;
+}
+
+interface ListWorkflowsResponse {
+  success: boolean;
+  count: number;
+  workflows: Array<{ id: string }>;
+}
+
+interface RunWorkflowResponse {
+  success: boolean;
+  workflowId: string;
+  stepResults: Record<string, unknown>;
+}
+
+interface BundleSearchResponse {
+  success: boolean;
+  error?: string;
 }
 
 function buildReservedDocIpv4(): string {
@@ -31,41 +85,78 @@ describe('WorkflowHandlers', () => {
     browserHandlers: {
       handlePageEvaluate: vi.fn(),
       handlePageNavigate: vi.fn(),
+      handlePageClick: vi.fn(),
+      handlePageType: vi.fn(),
       handleNetworkGetRequests: vi.fn(),
     },
-    advancedHandlers: {},
+    advancedHandlers: {
+      handleNetworkEnable: vi.fn(),
+      handleConsoleInjectFetchInterceptor: vi.fn(),
+      handleConsoleInjectXhrInterceptor: vi.fn(),
+      handleNetworkGetStats: vi.fn(),
+      handleNetworkGetRequests: vi.fn(),
+      handleNetworkExtractAuth: vi.fn(),
+      handleNetworkExportHar: vi.fn(),
+    },
     serverContext: {
       extensionWorkflowsById: new Map(),
       extensionWorkflowRuntimeById: new Map(),
       executeToolWithTracking: vi.fn(),
-      currentTier: 'workflow',
+      baseTier: 'workflow',
       config: {},
     },
-  } as any;
+  };
 
   let handlers: WorkflowHandlers;
 
   beforeEach(() => {
     vi.clearAllMocks();
     vi.stubGlobal('fetch', fetchMock);
-    isSsrfTargetMock.mockResolvedValue(false);
-    isPrivateHostMock.mockReturnValue(false);
-    handlers = new WorkflowHandlers(deps);
+    mockIsSsrfTarget.mockResolvedValue(false);
+    mockIsPrivateHost.mockReturnValue(false);
+    mockIsLoopbackHost.mockReturnValue(false);
+    mockIsLoopbackHttpUrl.mockReturnValue(false);
+    mockIsLocalSsrfBypassEnabled.mockReturnValue(false);
+    mockLookup.mockResolvedValue({ address: buildReservedDocIpv4(), family: 4 });
+    (deps.advancedHandlers.handleNetworkGetStats as any).mockResolvedValue({
+      content: [
+        { type: 'text', text: JSON.stringify({ success: true, stats: { totalRequests: 3 } }) },
+      ],
+    });
+    (deps.advancedHandlers.handleNetworkGetRequests as any).mockResolvedValue({
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            success: true,
+            requests: [{ url: 'https://vmoranv.github.io/jshookmcp/api' }],
+          }),
+        },
+      ],
+    });
+    (deps.advancedHandlers.handleNetworkExtractAuth as any).mockResolvedValue({
+      content: [{ type: 'text', text: JSON.stringify({ success: true, findings: [] }) }],
+    });
+    handlers = new WorkflowHandlers(
+      deps as unknown as ConstructorParameters<typeof WorkflowHandlers>[0],
+    );
   });
 
   it('validates page_script_register required fields', async () => {
-    const body = parseJson(await handlers.handlePageScriptRegister({ name: '', code: '' }));
+    const body = parseJson<PageScriptResponse>(
+      await handlers.handlePageScriptRegister({ name: '', code: '' }),
+    );
     expect(body.success).toBe(false);
     expect(body.error).toContain('name and code are required');
   });
 
   it('registers a custom page script', async () => {
-    const body = parseJson(
+    const body = parseJson<PageScriptResponse>(
       await handlers.handlePageScriptRegister({
         name: 'my_script',
         code: '(() => 123)()',
         description: 'demo',
-      })
+      }),
     );
     expect(body.success).toBe(true);
     expect(body.name).toBe('my_script');
@@ -73,14 +164,16 @@ describe('WorkflowHandlers', () => {
   });
 
   it('returns available scripts when script is missing', async () => {
-    const body = parseJson(await handlers.handlePageScriptRun({ name: 'nope' }));
+    const body = parseJson<PageScriptResponse>(
+      await handlers.handlePageScriptRun({ name: 'nope' }),
+    );
     expect(body.success).toBe(false);
     expect(body.error).toContain('not found');
     expect(Array.isArray(body.available)).toBe(true);
   });
 
   it('runs registered script through browser handlePageEvaluate', async () => {
-    deps.browserHandlers.handlePageEvaluate.mockResolvedValue({
+    (deps.browserHandlers.handlePageEvaluate as any).mockResolvedValue({
       content: [{ type: 'text', text: JSON.stringify({ success: true, value: 123 }) }],
     });
 
@@ -94,28 +187,53 @@ describe('WorkflowHandlers', () => {
       params: { a: 1 },
     });
     expect(deps.browserHandlers.handlePageEvaluate).toHaveBeenCalledOnce();
-    const payload = deps.browserHandlers.handlePageEvaluate.mock.calls[0]?.[0];
-    expect(payload.code).toContain('__params__');
-    expect(response.content[0].type).toBe('text');
+    const payload = (deps.browserHandlers.handlePageEvaluate as any).mock.calls[0]![0] as Record<
+      string,
+      unknown
+    >;
+    expect(String(payload.code)).toContain('__params__');
+    expect(response.content[0]!.type).toBe('text');
   });
 
   it('returns execution error when page script run throws', async () => {
-    deps.browserHandlers.handlePageEvaluate.mockRejectedValue(new Error('eval failed'));
+    (deps.browserHandlers.handlePageEvaluate as any).mockRejectedValue(new Error('eval failed'));
     await handlers.handlePageScriptRegister({
       name: 'script_fail',
       code: '(() => 1)()',
     });
 
-    const body = parseJson(await handlers.handlePageScriptRun({ name: 'script_fail' }));
+    const body = parseJson<PageScriptResponse>(
+      await handlers.handlePageScriptRun({ name: 'script_fail' }),
+    );
     expect(body.success).toBe(false);
     expect(body.error).toContain('eval failed');
     expect(body.script).toBe('script_fail');
   });
 
   it('validates api_probe_batch baseUrl', async () => {
-    const body = parseJson(await handlers.handleApiProbeBatch({}));
+    const body = parseJson<ApiProbeResponse>(await handlers.handleApiProbeBatch({}));
     expect(body.success).toBe(false);
     expect(body.error).toContain('baseUrl is required');
+  });
+
+  it('builds api_probe_batch page code with concurrent probing', async () => {
+    (deps.browserHandlers.handlePageEvaluate as any).mockResolvedValue({
+      content: [{ type: 'text', text: JSON.stringify({ success: true, probed: 2, results: {} }) }],
+    });
+
+    await handlers.handleApiProbeBatch({
+      baseUrl: 'https://vmoranv.github.io/jshookmcp',
+      paths: ['/a', '/b'],
+      method: 'GET',
+    });
+
+    expect(deps.browserHandlers.handlePageEvaluate).toHaveBeenCalledOnce();
+    const payload = (deps.browserHandlers.handlePageEvaluate as any).mock.calls[0]?.[0] as Record<
+      string,
+      unknown
+    >;
+    expect(String(payload.code)).toContain('Promise.all');
+    expect(String(payload.code)).toContain('maxConcurrency');
   });
 
   it('lists loaded extension workflows', async () => {
@@ -129,24 +247,17 @@ describe('WorkflowHandlers', () => {
       defaultMaxConcurrency: 2,
     });
 
-    const body = parseJson(await handlers.handleListExtensionWorkflows());
+    const body = parseJson<ListWorkflowsResponse>(await handlers.handleListExtensionWorkflows());
     expect(body.success).toBe(true);
     expect(body.count).toBe(1);
+    // @ts-expect-error — auto-suppressed [TS2532]
     expect(body.workflows[0].id).toBe('workflow.demo.v1');
   });
 
   it('executes a loaded extension workflow with node input overrides', async () => {
-    const workflow: WorkflowContract = {
-      kind: 'workflow-contract',
-      version: 1,
-      id: 'workflow.demo.v1',
-      displayName: 'Demo Workflow',
-      build() {
-        return toolNode('demo-node', 'demo_tool', {
-          input: { value: 'base' },
-        });
-      },
-    };
+    const workflow: WorkflowContract = defineWorkflow('workflow.demo.v1', 'Demo Workflow', (w) =>
+      w.buildGraph(() => toolStep('demo-node', 'demo_tool', { input: { value: 'base' } })),
+    );
 
     deps.serverContext.extensionWorkflowsById.set('workflow.demo.v1', {
       id: 'workflow.demo.v1',
@@ -157,25 +268,29 @@ describe('WorkflowHandlers', () => {
       workflow,
       source: 'fixtures/demo.workflow.ts',
     });
-    deps.serverContext.executeToolWithTracking.mockResolvedValue({
+    (deps.serverContext.executeToolWithTracking as any).mockResolvedValue({
       content: [{ type: 'text', text: JSON.stringify({ success: true, echoed: true }) }],
     });
 
-    const body = parseJson(await handlers.handleRunExtensionWorkflow({
-      workflowId: 'workflow.demo.v1',
-      nodeInputOverrides: {
-        'demo-node': { value: 'override' },
-      },
-    }));
+    const body = parseJson<RunWorkflowResponse>(
+      await handlers.handleRunExtensionWorkflow({
+        workflowId: 'workflow.demo.v1',
+        nodeInputOverrides: {
+          'demo-node': { value: 'override' },
+        },
+      }),
+    );
 
     expect(body.success).toBe(true);
     expect(body.workflowId).toBe('workflow.demo.v1');
-    expect(deps.serverContext.executeToolWithTracking).toHaveBeenCalledWith('demo_tool', { value: 'override' });
+    expect(deps.serverContext.executeToolWithTracking).toHaveBeenCalledWith('demo_tool', {
+      value: 'override',
+    });
     expect(body.stepResults['demo-node']).toBeDefined();
   });
 
   it('keeps https bundle fetches on hostname to preserve TLS validation', async () => {
-    lookupMock.mockResolvedValue({ address: buildReservedDocIpv4(), family: 4 });
+    mockLookup.mockResolvedValue({ address: buildReservedDocIpv4(), family: 4 });
     fetchMock.mockResolvedValue({
       ok: true,
       status: 200,
@@ -184,25 +299,25 @@ describe('WorkflowHandlers', () => {
       text: vi.fn(async () => 'const token = "abc";'),
     });
 
-    const body = parseJson(await handlers.handleJsBundleSearch({
-      url: 'https://assets.example.com/main.js',
-      patterns: [{ name: 'auth', regex: 'token' }],
-    }));
+    const body = parseJson<BundleSearchResponse>(
+      await handlers.handleJsBundleSearch({
+        url: 'https://vmoranv.github.io/jshookmcp/assets/main.js',
+        patterns: [{ name: 'auth', regex: 'token' }],
+      }),
+    );
 
     expect(body.success).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith(
-      'https://assets.example.com/main.js',
+      'https://vmoranv.github.io/jshookmcp/assets/main.js',
       expect.objectContaining({
         redirect: 'manual',
         headers: {},
-      })
+      }),
     );
   });
 
-  it('pins http bundle fetches to the resolved IP with Host preserved', async () => {
-    const resolvedAddress = buildReservedDocIpv4();
-    lookupMock.mockResolvedValue({ address: resolvedAddress, family: 4 });
+  it('blocks remote http bundle fetches unless they are loopback', async () => {
     fetchMock.mockResolvedValue({
       ok: true,
       status: 200,
@@ -211,21 +326,15 @@ describe('WorkflowHandlers', () => {
       text: vi.fn(async () => 'const token = "abc";'),
     });
 
-    const body = parseJson(await handlers.handleJsBundleSearch({
-      url: 'http://assets.example.com/main.js',
-      patterns: [{ name: 'auth', regex: 'token' }],
-    }));
+    const body = parseJson<BundleSearchResponse>(
+      await handlers.handleJsBundleSearch({
+        url: 'http://vmoranv.github.io/jshookmcp/assets/main.js',
+        patterns: [{ name: 'auth', regex: 'token' }],
+      }),
+    );
 
-    expect(body.success).toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [calledUrl, calledOptions] = fetchMock.mock.calls[0] as [string, Record<string, unknown>];
-    const parsed = new URL(calledUrl);
-    expect(parsed.protocol).toBe('http:');
-    expect(parsed.hostname).toBe(resolvedAddress);
-    expect(parsed.pathname).toBe('/main.js');
-    expect(calledOptions).toEqual(expect.objectContaining({
-      redirect: 'manual',
-      headers: { Host: 'assets.example.com' },
-    }));
+    expect(body.success).toBe(false);
+    expect(body.error).toContain('networkPolicy.allowInsecureHttp');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

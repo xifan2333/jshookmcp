@@ -3,18 +3,29 @@ import { EventEmitter } from 'node:events';
 
 const state = vi.hoisted(() => {
   const execAsync = vi.fn();
+  const execFileAsync = vi.fn();
   const promisify = vi.fn(() => execAsync);
   const spawn = vi.fn();
-  return { execAsync, promisify, spawn };
+  return { execAsync, execFileAsync, promisify, spawn };
 });
 
-vi.mock('child_process', () => ({
-  exec: vi.fn(),
-  spawn: state.spawn,
-}));
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return {
+    ...actual,
+    exec: vi.fn(),
+    execFile: vi.fn(),
+    spawn: state.spawn,
+  };
+});
 
 vi.mock('util', () => ({
-  promisify: state.promisify,
+  promisify: vi.fn((fn: any) => {
+    if (fn === (require('child_process') as { execFile: unknown }).execFile) {
+      return state.execFileAsync;
+    }
+    return state.execAsync;
+  }),
 }));
 
 vi.mock('@src/utils/logger', () => ({
@@ -61,7 +72,8 @@ describe('MacProcessManager', () => {
   it('getProcessByPid parses ps -p output correctly', async () => {
     setupExecByCommand({
       'ps -p 123 -o pid,ppid,pcpu,pmem,comm,args': {
-        stdout: 'PID PPID %CPU %MEM COMM ARGS\n123 1 2.5 3.5 /usr/bin/primary-browser /usr/bin/primary-browser --test\n',
+        stdout:
+          'PID PPID %CPU %MEM COMM ARGS\n123 1 2.5 3.5 /usr/bin/primary-browser /usr/bin/primary-browser --test\n',
       },
       'ps -p 123 -o comm=': { stdout: '/usr/bin/primary-browser\n' },
     });
@@ -125,7 +137,9 @@ describe('MacProcessManager', () => {
       executablePath: '/Applications/Primary Browser.app/Contents/MacOS/primary-browser',
     });
 
-    const pending = manager.launchWithDebug('/Applications/Primary Browser.app/Contents/MacOS/primary-browser');
+    const pending = manager.launchWithDebug(
+      '/Applications/Primary Browser.app/Contents/MacOS/primary-browser',
+    );
     await vi.runAllTimersAsync();
     const result = await pending;
 
@@ -140,5 +154,24 @@ describe('MacProcessManager', () => {
     const ok = await manager.killProcess(0);
 
     expect(ok).toBe(false);
+  });
+
+  it('launchWithDebug returns null when spawn returns undefined PID', async () => {
+    vi.useFakeTimers();
+    const child = new EventEmitter() as any;
+    child.pid = undefined;
+    child.unref = vi.fn();
+    state.spawn.mockReturnValue(child);
+    setupExecByCommand({});
+    const manager = new MacProcessManager();
+
+    const pending = manager.launchWithDebug(
+      '/Applications/Primary Browser.app/Contents/MacOS/primary-browser',
+    );
+    await vi.runAllTimersAsync();
+    const result = await pending;
+
+    expect(result).toBeNull();
+    vi.useRealTimers();
   });
 });

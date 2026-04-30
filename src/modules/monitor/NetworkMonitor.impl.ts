@@ -1,4 +1,4 @@
-import type { CDPSession } from 'rebrowser-puppeteer-core';
+import type { CDPSessionLike } from '@modules/browser/CDPSessionLike';
 import { logger } from '@utils/logger';
 import type { NetworkRequest, NetworkResponse } from '@modules/monitor/NetworkMonitor.types';
 import {
@@ -19,6 +19,7 @@ interface CDPRequestWillBeSentPayload {
     method: string;
     headers?: UnknownRecord;
     postData?: string;
+    httpVersion?: string;
   };
   timestamp: number;
   type?: string;
@@ -120,6 +121,7 @@ export class NetworkMonitor {
   private responses: Map<string, NetworkResponse> = new Map();
   private readonly MAX_NETWORK_RECORDS = 500;
   private readonly MAX_INJECTED_RECORDS = 500;
+  private readonly JS_RESPONSE_CONCURRENCY = 6;
 
   /** LRU cache for response bodies, auto-captured on loadingFinished. */
   private responseBodyCache = new Map<string, { body: string; base64Encoded: boolean }>();
@@ -131,7 +133,7 @@ export class NetworkMonitor {
     loadingFinished?: (params: unknown) => void;
   } = {};
 
-  constructor(private cdpSession: CDPSession) {
+  constructor(private cdpSession: CDPSessionLike) {
     // Mark as disabled on session drop — ConsoleMonitor will recreate us on reconnect
     this.cdpSession.on('disconnected', () => {
       logger.warn('NetworkMonitor: CDP session disconnected');
@@ -173,6 +175,7 @@ export class NetworkMonitor {
           postData: params.request.postData,
           timestamp: params.timestamp,
           type: params.type,
+          httpVersion: params.request.httpVersion,
           initiator: params.initiator,
         };
 
@@ -227,7 +230,9 @@ export class NetworkMonitor {
 
         // Auto-capture response body into LRU cache (fire-and-forget)
         this.captureResponseBody(params.requestId).catch((err) => {
-          logger.debug(`[BodyCache] Auto-capture failed for ${params.requestId}: ${err instanceof Error ? err.message : String(err)}`);
+          logger.debug(
+            `[BodyCache] Auto-capture failed for ${params.requestId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
         });
       };
 
@@ -274,7 +279,9 @@ export class NetworkMonitor {
 
       // Skip bodies larger than 1MB to prevent memory bloat
       if (rawResult.body.length > 1_048_576) {
-        logger.debug(`[BodyCache] Skipping oversized body for ${requestId} (${rawResult.body.length} chars)`);
+        logger.debug(
+          `[BodyCache] Skipping oversized body for ${requestId} (${rawResult.body.length} chars)`,
+        );
         return;
       }
 
@@ -292,12 +299,12 @@ export class NetworkMonitor {
       });
 
       logger.debug(
-        `[BodyCache] Cached body for ${requestId} (${rawResult.body.length} chars, url=${response.url})`
+        `[BodyCache] Cached body for ${requestId} (${rawResult.body.length} chars, url=${response.url})`,
       );
     } catch (err) {
       // Body not available (e.g., 204, redirect, streaming) — log and skip
       logger.debug(
-        `[BodyCache] Could not capture body for ${requestId}: ${err instanceof Error ? err.message : String(err)}`
+        `[BodyCache] Could not capture body for ${requestId}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -345,7 +352,7 @@ export class NetworkMonitor {
       requestCount: this.requests.size,
       responseCount: this.responses.size,
       listenerCount: Object.keys(this.networkListeners).filter(
-        (key) => this.networkListeners[key as keyof typeof this.networkListeners] !== undefined
+        (key) => this.networkListeners[key as keyof typeof this.networkListeners] !== undefined,
       ).length,
       cdpSessionActive: true,
     };
@@ -407,7 +414,7 @@ export class NetworkMonitor {
 
     if (!this.networkEnabled) {
       logger.error(
-        'Network monitoring is not enabled. Call enable() with enableNetwork: true first.'
+        'Network monitoring is not enabled. Call enable() with enableNetwork: true first.',
       );
       return null;
     }
@@ -427,14 +434,14 @@ export class NetworkMonitor {
 
     if (!request) {
       logger.error(
-        `Request not found: ${requestId}. Make sure network monitoring was enabled before the request.`
+        `Request not found: ${requestId}. Make sure network monitoring was enabled before the request.`,
       );
       return null;
     }
 
     if (!response) {
       logger.warn(
-        `Response not yet received for request: ${requestId}. The request may still be pending.`
+        `Response not yet received for request: ${requestId}. The request may still be pending.`,
       );
       return null;
     }
@@ -480,6 +487,14 @@ export class NetworkMonitor {
       requestId: string;
     }>
   > {
+    const candidates = Array.from(this.responses.entries()).filter(([, response]) => {
+      return (
+        response.mimeType.includes('javascript') ||
+        response.url.endsWith('.js') ||
+        response.url.includes('.js?')
+      );
+    });
+
     const jsResponses: Array<{
       url: string;
       content: string;
@@ -487,27 +502,40 @@ export class NetworkMonitor {
       requestId: string;
     }> = [];
 
-    for (const [requestId, response] of this.responses.entries()) {
-      if (
-        response.mimeType.includes('javascript') ||
-        response.url.endsWith('.js') ||
-        response.url.includes('.js?')
-      ) {
-        const bodyResult = await this.getResponseBody(requestId);
+    for (let i = 0; i < candidates.length; i += this.JS_RESPONSE_CONCURRENCY) {
+      const batch = candidates.slice(i, i + this.JS_RESPONSE_CONCURRENCY);
+      const batchResults = await Promise.all(
+        batch.map(async ([requestId, response]) => {
+          const bodyResult = await this.getResponseBody(requestId);
+          if (!bodyResult) {
+            return null;
+          }
 
-        if (bodyResult) {
           const content = bodyResult.base64Encoded
             ? Buffer.from(bodyResult.body, 'base64').toString('utf-8')
             : bodyResult.body;
 
-          jsResponses.push({
+          return {
             url: response.url,
             content,
             size: content.length,
             requestId,
-          });
-        }
-      }
+          };
+        }),
+      );
+
+      jsResponses.push(
+        ...batchResults.filter(
+          (
+            value,
+          ): value is {
+            url: string;
+            content: string;
+            size: number;
+            requestId: string;
+          } => value !== null,
+        ),
+      );
     }
 
     logger.info(`Collected ${jsResponses.length} JavaScript responses`);
@@ -552,30 +580,42 @@ export class NetworkMonitor {
     };
   }
 
-  async injectXHRInterceptor(): Promise<void> {
+  async injectXHRInterceptor(options?: { persistent?: boolean }): Promise<void> {
     if (!this.cdpSession) {
       throw new Error('CDP session not initialized');
     }
     const interceptorCode = buildXHRInterceptorCode(this.MAX_INJECTED_RECORDS);
 
-    await this.cdpSession.send('Runtime.evaluate', {
-      expression: interceptorCode,
-    });
-
-    logger.info('XHR interceptor injected');
+    if (options?.persistent) {
+      await this.cdpSession.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: interceptorCode,
+      });
+      logger.info('XHR interceptor injected (persistent)');
+    } else {
+      await this.cdpSession.send('Runtime.evaluate', {
+        expression: interceptorCode,
+      });
+      logger.info('XHR interceptor injected');
+    }
   }
 
-  async injectFetchInterceptor(): Promise<void> {
+  async injectFetchInterceptor(options?: { persistent?: boolean }): Promise<void> {
     if (!this.cdpSession) {
       throw new Error('CDP session not initialized');
     }
     const interceptorCode = buildFetchInterceptorCode(this.MAX_INJECTED_RECORDS);
 
-    await this.cdpSession.send('Runtime.evaluate', {
-      expression: interceptorCode,
-    });
-
-    logger.info('Fetch interceptor injected');
+    if (options?.persistent) {
+      await this.cdpSession.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: interceptorCode,
+      });
+      logger.info('Fetch interceptor injected (persistent)');
+    } else {
+      await this.cdpSession.send('Runtime.evaluate', {
+        expression: interceptorCode,
+      });
+      logger.info('Fetch interceptor injected');
+    }
   }
 
   async getXHRRequests(): Promise<Record<string, unknown>[]> {

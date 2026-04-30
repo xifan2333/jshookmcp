@@ -1,11 +1,14 @@
 export type { CodeLocation, Result } from '@internal-types/common';
 export type {
   Config,
-  LLMConfig,
   PuppeteerConfig,
   MCPConfig,
   CacheConfig,
   PerformanceConfig,
+  SearchConfig,
+  SearchQueryCategoryProfileConfig,
+  SearchCjkQueryAliasConfig,
+  SearchIntentToolBoostRuleConfig,
 } from '@internal-types/config';
 export type { BrowserContext } from '@internal-types/browser';
 export type {
@@ -21,6 +24,10 @@ export type {
   Transformation,
   DeobfuscateOptions,
   DeobfuscateResult,
+  DeobfuscateMappingRule,
+  DeobfuscateSavedArtifact,
+  DeobfuscateBundleModuleSummary,
+  DeobfuscateBundleSummary,
 } from '@internal-types/deobfuscator';
 export type {
   UnderstandCodeOptions,

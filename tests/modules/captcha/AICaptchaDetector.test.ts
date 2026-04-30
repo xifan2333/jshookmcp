@@ -25,10 +25,28 @@ vi.mock('fs/promises', () => ({
 
 import { AICaptchaDetector } from '@modules/captcha/AICaptchaDetector';
 
-function createPage(overrides: Partial<any> = {}) {
+class TestAICaptchaDetector extends AICaptchaDetector {
+  public getScreenshotDir() {
+    return this.screenshotDir;
+  }
+
+  public evaluateFallback(pageInfo: any) {
+    return super.evaluateFallbackTextAnalysis(pageInfo);
+  }
+
+  public applyGuardrails(pageInfo: any, result: any) {
+    return super.applyLocalGuardrails(pageInfo, result);
+  }
+
+  public override async saveScreenshot(base64: string): Promise<string> {
+    return super.saveScreenshot(base64);
+  }
+}
+
+function createPage(overrides: Record<string, unknown> = {}) {
   return {
     screenshot: vi.fn(async () => Buffer.from('img').toString('base64')),
-    url: vi.fn(() => 'https://site.test/login'),
+    url: vi.fn(() => 'https://vmoranv.github.io/jshookmcp/login'),
     title: vi.fn(async () => 'Security Check'),
     evaluate: vi.fn(async () => ({
       bodyText: 'Please verify',
@@ -48,76 +66,150 @@ describe('AICaptchaDetector', () => {
     fsState.writeFile.mockReset();
   });
 
-  it('detects captcha from AI JSON response', async () => {
-    const llm = {
-      analyzeImage: vi.fn(async () =>
-        JSON.stringify({
-          detected: true,
-          type: 'slider',
-          confidence: 96,
-          reasoning: 'slider present',
-          vendor: 'geetest',
-          suggestions: ['solve'],
-        })
-      ),
-    } as any;
-    const detector = new AICaptchaDetector(llm);
-    const result = await detector.detect(createPage());
+  it('detects captcha from strong local heuristics', async () => {
+    const detector = new TestAICaptchaDetector();
+    const page = createPage({
+      title: vi.fn(async () => '安全验证'),
+      evaluate: vi.fn(async () => ({
+        bodyText: '请完成安全验证，并拖动滑块继续',
+        hasIframes: false,
+        suspiciousElements: ['.captcha-slider (1)'],
+      })),
+    });
+
+    const result = await detector.detect(page);
 
     expect(result.detected).toBe(true);
-    expect(result.type).toBe('slider');
-    expect(result.vendor).toBe('geetest');
-    expect(llm.analyzeImage).toHaveBeenCalledTimes(1);
+    expect(result.type).toBe('unknown');
+    expect(result.confidence).toBe(60);
+    expect(result.reasoning).toContain('Fallback heuristics');
   });
 
-  it('falls back to external-analysis guidance when model has no vision support', async () => {
-    vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
-    const llm = {
-      analyzeImage: vi.fn(async () => {
-        throw new Error('model does not support image analysis');
-      }),
-    } as any;
-    const detector = new AICaptchaDetector(llm, '/tmp/snaps');
-    const result = await detector.detect(createPage());
-
-    expect(result.detected).toBe(false);
-    expect(result.vendor).toBe('external-ai-required');
-    expect(result.screenshotPath).toContain('captcha-1700000000000.png');
-    expect(fsState.mkdir).toHaveBeenCalled();
-    expect(fsState.writeFile).toHaveBeenCalled();
-  });
-
-  it('falls back to rule-based text analysis on generic AI failure', async () => {
-    const llm = {
-      analyzeImage: vi.fn(async () => {
-        throw new Error('network error');
-      }),
-    } as any;
+  it('does not misclassify OTP text as captcha during fallback analysis', async () => {
+    const detector = new TestAICaptchaDetector();
     const page = createPage({
-      title: vi.fn(async () => 'Home'),
-      evaluate: vi.fn(async () => ({ bodyText: 'Welcome', hasIframes: false, suspiciousElements: [] })),
+      title: vi.fn(async () => '手机验证'),
+      evaluate: vi.fn(async () => ({
+        bodyText: '请输入验证码，我们已发送短信验证码',
+        hasIframes: false,
+        suspiciousElements: ['[class*="verify"] (1)'],
+      })),
     });
-    const detector = new AICaptchaDetector(llm);
+
     const result = await detector.detect(page);
 
     expect(result.detected).toBe(false);
+    expect(result.type).toBe('none');
+    expect(result.confidence).toBe(95);
+    expect(result.reasoning).toContain('OTP');
+  });
+
+  it('returns a generic negative result when strong captcha signals are absent', async () => {
+    const detector = new TestAICaptchaDetector();
+    const page = createPage({
+      title: vi.fn(async () => 'Home'),
+      evaluate: vi.fn(async () => ({
+        bodyText: 'Welcome back',
+        hasIframes: false,
+        suspiciousElements: [],
+      })),
+    });
+
+    const result = await detector.detect(page);
+
+    expect(result.detected).toBe(false);
+    expect(result.type).toBe('none');
     expect(result.confidence).toBe(90);
   });
 
-  it('handles malformed AI response with heuristic fallback parser', () => {
-    const detector = new AICaptchaDetector({ analyzeImage: vi.fn() } as any) as any;
-    const result = detector.parseAIResponse('Detected: true; confidence maybe high', '');
+  it('treats strong captcha signals as higher priority than OTP-like wording', async () => {
+    const detector = new TestAICaptchaDetector();
+    const page = createPage({
+      title: vi.fn(async () => '安全验证'),
+      evaluate: vi.fn(async () => ({
+        bodyText: '请输入验证码后拖动滑块完成安全验证',
+        hasIframes: false,
+        suspiciousElements: ['.captcha-slider (1)'],
+      })),
+    });
+
+    const result = await detector.detect(page);
 
     expect(result.detected).toBe(true);
-    expect(result.reasoning).toContain('AI parse failed');
+    expect(result.type).toBe('unknown');
+    expect(result.confidence).toBe(55);
+    expect(result.reasoning).toContain('strong CAPTCHA signals');
+  });
+
+  it('evaluateFallbackTextAnalysis handles verification wording without strong markers', () => {
+    const detector = new TestAICaptchaDetector();
+    const result = detector.evaluateFallback({
+      url: 'https://vmoranv.github.io/jshookmcp/verify',
+      title: '账号验证',
+      bodyText: '请完成验证后继续',
+      hasIframes: false,
+      suspiciousElements: ['[class*="verify"] (1)'],
+    });
+
+    expect(result.detected).toBe(false);
+    expect(result.type).toBe('none');
+    expect(result.confidence).toBe(90);
+  });
+
+  it('applyLocalGuardrails overrides false negatives when local heuristics are strong', () => {
+    const detector = new TestAICaptchaDetector();
+    const pageInfo = {
+      url: 'https://vmoranv.github.io/jshookmcp/login',
+      title: '安全验证',
+      bodyText: '请完成安全验证，并拖动滑块继续',
+      hasIframes: false,
+      suspiciousElements: ['.captcha-slider (1)'],
+    };
+
+    const result = detector.applyGuardrails(pageInfo, {
+      detected: false,
+      type: 'none',
+      confidence: 92,
+      reasoning: 'no captcha',
+      screenshotPath: 'snap.png',
+    });
+
+    expect(result.detected).toBe(true);
+    expect(result.type).toBe('unknown');
+    expect(result.confidence).toBe(60);
+    expect(result.reasoning).toContain('AI reported no CAPTCHA');
+    expect(result.screenshotPath).toBe('snap.png');
+  });
+
+  it('applyLocalGuardrails preserves negatives when no strong override signals exist', () => {
+    const detector = new TestAICaptchaDetector();
+    const pageInfo = {
+      url: 'https://vmoranv.github.io/jshookmcp/verify',
+      title: '账号验证',
+      bodyText: '请完成验证后继续',
+      hasIframes: false,
+      suspiciousElements: ['[class*="verify"] (1)'],
+    };
+
+    const result = detector.applyGuardrails(pageInfo, {
+      detected: false,
+      type: 'none',
+      confidence: 92,
+      reasoning: 'no captcha',
+    });
+
+    expect(result.detected).toBe(false);
+    expect(result.type).toBe('none');
+    expect(result.confidence).toBe(92);
+    expect(result.reasoning).toBe('no captcha');
   });
 
   it('waitForCompletion returns true when captcha disappears or confidence drops', async () => {
     vi.useFakeTimers();
-    const detector = new AICaptchaDetector({ analyzeImage: vi.fn() } as any);
+    const detector = new TestAICaptchaDetector();
     vi.spyOn(detector, 'detect')
-      .mockResolvedValueOnce({ detected: true, confidence: 80, reasoning: '' })
-      .mockResolvedValueOnce({ detected: true, confidence: 40, reasoning: '' });
+      .mockResolvedValueOnce({ detected: true, type: 'unknown', confidence: 80, reasoning: '' })
+      .mockResolvedValueOnce({ detected: true, type: 'unknown', confidence: 40, reasoning: '' });
 
     const promise = detector.waitForCompletion(createPage(), 5000);
     await vi.advanceTimersByTimeAsync(3100);
@@ -128,8 +220,13 @@ describe('AICaptchaDetector', () => {
 
   it('waitForCompletion returns false after timeout', async () => {
     vi.useFakeTimers();
-    const detector = new AICaptchaDetector({ analyzeImage: vi.fn() } as any);
-    vi.spyOn(detector, 'detect').mockResolvedValue({ detected: true, confidence: 99, reasoning: '' });
+    const detector = new TestAICaptchaDetector();
+    vi.spyOn(detector, 'detect').mockResolvedValue({
+      detected: true,
+      type: 'unknown',
+      confidence: 99,
+      reasoning: '',
+    });
 
     const promise = detector.waitForCompletion(createPage(), 1000);
     await vi.advanceTimersByTimeAsync(3500);
@@ -140,7 +237,7 @@ describe('AICaptchaDetector', () => {
 
   it('saveScreenshot writes decoded bytes and returns path', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(42);
-    const detector = new AICaptchaDetector({ analyzeImage: vi.fn() } as any, '/tmp/captcha') as any;
+    const detector = new TestAICaptchaDetector('/tmp/captcha');
 
     const path = await detector.saveScreenshot(Buffer.from('abc').toString('base64'));
 

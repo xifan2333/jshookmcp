@@ -14,7 +14,8 @@ import {
   PROCESS_LIST_MAX_BUFFER_BYTES,
   PROCESS_LAUNCH_WAIT_MS,
 } from '@src/constants';
-import { ProcessInfo, WindowInfo } from '@modules/process/ProcessManager';
+import { ProcessRegistry } from '@utils/ProcessRegistry';
+import type { ProcessInfo, WindowInfo } from '@modules/process/ProcessManager';
 
 const execAsync = promisify(exec);
 
@@ -50,8 +51,10 @@ export class LinuxProcessManager {
   private isWayland: boolean = false;
 
   constructor() {
-    this.detectDisplayServer();
-    logger.info('LinuxProcessManager initialized', { displayServer: this.isWayland ? 'Wayland' : 'X11' });
+    void this.detectDisplayServer();
+    logger.info('LinuxProcessManager initialized', {
+      displayServer: this.isWayland ? 'Wayland' : 'X11',
+    });
   }
 
   private async detectDisplayServer(): Promise<void> {
@@ -71,16 +74,20 @@ export class LinuxProcessManager {
       const safePattern = sanitizePattern(pattern);
       const { stdout } = await execAsync(
         `ps aux | grep -i "${safePattern}" | grep -v grep || true`,
-        { maxBuffer: PROCESS_LIST_MAX_BUFFER_BYTES }
+        { maxBuffer: PROCESS_LIST_MAX_BUFFER_BYTES },
       );
 
       const processes: ProcessInfo[] = [];
-      const lines = stdout.trim().split('\n').filter(line => line.trim());
+      const lines = stdout
+        .trim()
+        .split('\n')
+        .filter((line) => line.trim());
 
       for (const line of lines) {
         const parts = line.trim().split(/\s+/);
         if (parts.length >= 11) {
           const pid = parseInt(parts[1] || '0', 10);
+          if (isNaN(pid)) continue; // skip header line
           const cpu = parseFloat(parts[2] || '0');
           const mem = parseFloat(parts[3] || '0');
           const command = parts.slice(10).join(' ');
@@ -109,9 +116,10 @@ export class LinuxProcessManager {
   async getProcessByPid(pid: number): Promise<ProcessInfo | null> {
     try {
       pid = safePid(pid);
-      // Read from /proc filesystem
       const { stdout } = await execAsync(`cat /proc/${pid}/status 2>/dev/null || echo ""`);
-      const { stdout: cmdline } = await execAsync(`cat /proc/${pid}/cmdline 2>/dev/null | tr '\0' ' ' || echo ""`);
+      const { stdout: cmdline } = await execAsync(
+        `cat /proc/${pid}/cmdline 2>/dev/null | tr '\0' ' ' || echo ""`,
+      );
       const { stdout: stat } = await execAsync(`cat /proc/${pid}/stat 2>/dev/null || echo ""`);
 
       if (!stdout.trim()) {
@@ -126,7 +134,6 @@ export class LinuxProcessManager {
         }
       }
 
-      // Parse stat file for CPU info
       const statParts = stat.trim().split(' ');
       const utime = statParts.length > 13 ? parseInt(statParts[13] || '0', 10) : 0;
       const stime = statParts.length > 14 ? parseInt(statParts[14] || '0', 10) : 0;
@@ -137,7 +144,9 @@ export class LinuxProcessManager {
         executablePath: await this.getProcessPath(pid),
         commandLine: cmdline.trim() || undefined,
         parentPid: status['PPid'] ? parseInt(status['PPid'], 10) : undefined,
-        memoryUsage: status['VmRSS'] ? parseInt(status['VmRSS'].replace(/\D/g, ''), 10) * 1024 : undefined,
+        memoryUsage: status['VmRSS']
+          ? parseInt(status['VmRSS'].replace(/\D/g, ''), 10) * 1024
+          : undefined,
         cpuUsage: utime + stime,
       };
     } catch (error) {
@@ -163,35 +172,80 @@ export class LinuxProcessManager {
    * Get all windows for a process (X11 only)
    */
   async getProcessWindows(pid: number): Promise<WindowInfo[]> {
-    if (this.isWayland) {
-      logger.warn('Window enumeration on Wayland is limited. Consider using X11 or xdotool.');
-      return [];
-    }
+    const windows: WindowInfo[] = [];
 
     try {
       pid = safePid(pid);
-      // Check if xdotool is available
-      const { stdout: xdotoolCheck } = await execAsync('which xdotool 2>/dev/null || echo ""');
-      if (!xdotoolCheck.trim()) {
-        logger.warn('xdotool not found. Install it for window management: sudo apt-get install xdotool');
-        return [];
+
+      if (this.isWayland) {
+        logger.debug('Attempting Wayland window enumeration via compositor-specific APIs');
+
+        // 1. Try Hyprland
+        try {
+          const { stdout: hyprctlOut } = await execAsync('hyprctl clients -j 2>/dev/null');
+          if (hyprctlOut.trim()) {
+            const clients = JSON.parse(hyprctlOut);
+            for (const client of clients) {
+              if (client.pid === pid) {
+                windows.push({
+                  handle: client.address || client.window || '0',
+                  title: client.title || '',
+                  className: client.class || '',
+                  processId: pid,
+                  threadId: 0,
+                });
+              }
+            }
+            if (windows.length > 0) return windows;
+          }
+        } catch {
+          // Ignore hyprctl failures
+        }
+
+        // 2. GNOME Wayland: org.gnome.Shell.Eval is disabled by default since GNOME 42.
+        // Keeping as best-effort; no window data is parsed from this path.
+        try {
+          const { stdout: gnomeOut } = await execAsync(
+            `gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell --method org.gnome.Shell.Eval "global.get_window_actors().filter(w => w.meta_window.get_pid() === ${pid}).map(w => w.meta_window.get_title() + '|' + w.meta_window.get_wm_class())" 2>/dev/null`,
+          );
+          if (gnomeOut.includes(String(pid)) || gnomeOut.includes(',')) {
+            logger.debug(
+              'GNOME Wayland window query returned data, but reliable parsing is not yet implemented',
+            );
+          }
+        } catch {
+          // Expected: gdbus Eval is restricted on most GNOME ≥42 installs
+        }
       }
 
-      // Search for windows by PID
-      const { stdout } = await execAsync(
-        `xdotool search --all --pid ${pid} 2>/dev/null || true`
-      );
+      // Fallback to X11 / XWayland
+      const { stdout: xdotoolCheck } = await execAsync('which xdotool 2>/dev/null || echo ""');
+      if (!xdotoolCheck.trim()) {
+        if (this.isWayland && windows.length === 0) {
+          logger.warn(
+            'Wayland native enumeration failed and xdotool is missing. Install xdotool for XWayland fallback.',
+          );
+        } else if (!this.isWayland) {
+          logger.warn(
+            'xdotool not found. Install it for window management: sudo apt-get install xdotool',
+          );
+        }
+        return windows;
+      }
 
-      const windows: WindowInfo[] = [];
-      const windowIds = stdout.trim().split('\n').filter(id => id.trim());
+      const { stdout } = await execAsync(`xdotool search --all --pid ${pid} 2>/dev/null || true`);
+      const windowIds = stdout
+        .trim()
+        .split('\n')
+        .filter((id) => id.trim());
 
       for (const windowId of windowIds) {
         try {
           const { stdout: title } = await execAsync(
-            `xdotool getwindowname ${windowId} 2>/dev/null || echo ""`
+            `xdotool getwindowname ${windowId} 2>/dev/null || echo ""`,
           );
           const { stdout: className } = await execAsync(
-            `xdotool getwindowclassname ${windowId} 2>/dev/null || echo ""`
+            `xdotool getwindowclassname ${windowId} 2>/dev/null || echo ""`,
           );
 
           windows.push({
@@ -209,7 +263,7 @@ export class LinuxProcessManager {
       return windows;
     } catch (error) {
       logger.error(`Failed to get windows for PID ${pid}:`, error);
-      return [];
+      return windows;
     }
   }
 
@@ -223,7 +277,6 @@ export class LinuxProcessManager {
     };
 
     try {
-      // Find all chrome/chromium processes
       const processes = await this.findProcesses('chrome');
 
       // Batch-fetch detailed info to avoid N+1 sequential exec calls
@@ -257,15 +310,16 @@ export class LinuxProcessManager {
       // Find target window
       const allPids = [
         result.mainProcess?.pid,
-        ...result.rendererProcesses.map(p => p.pid),
+        ...result.rendererProcesses.map((p) => p.pid),
       ].filter(Boolean) as number[];
 
       for (const pid of allPids) {
         const windows = await this.getProcessWindows(pid);
-        const targetWindow = windows.find(w =>
-          w.title.includes('Chrome') ||
-          w.className.includes('Chrome') ||
-          w.title.includes('Chromium')
+        const targetWindow = windows.find(
+          (w) =>
+            w.title.includes('Chrome') ||
+            w.className.includes('Chrome') ||
+            w.title.includes('Chromium'),
         );
 
         if (targetWindow) {
@@ -294,17 +348,17 @@ export class LinuxProcessManager {
     try {
       pid = safePid(pid);
       const { stdout: cmdline } = await execAsync(
-        `cat /proc/${pid}/cmdline 2>/dev/null | tr '\0' ' ' || echo ""`
+        `cat /proc/${pid}/cmdline 2>/dev/null | tr '\0' ' ' || echo ""`,
       );
       const { stdout: status } = await execAsync(
-        `cat /proc/${pid}/status 2>/dev/null | grep PPid || echo ""`
+        `cat /proc/${pid}/status 2>/dev/null | grep PPid || echo ""`,
       );
 
       const ppidMatch = status.match(/PPid:\s*(\d+)/);
 
       return {
         commandLine: cmdline.trim() || undefined,
-        parentPid: ppidMatch && ppidMatch[1] ? parseInt(ppidMatch[1], 10) : undefined,
+        parentPid: ppidMatch?.[1] ? parseInt(ppidMatch[1], 10) : undefined,
       };
     } catch (error) {
       logger.error(`Failed to get command line for PID ${pid}:`, error);
@@ -315,15 +369,15 @@ export class LinuxProcessManager {
   /**
    * Check if a process has a debug port enabled
    */
-  async checkDebugPort(pid: number): Promise<number | null> {
+  async checkDebugPort(pid: number, options?: { commandLine?: string }): Promise<number | null> {
     try {
       pid = safePid(pid);
-      // Check for --remote-debugging-port in command line
-      const { commandLine } = await this.getProcessCommandLine(pid);
+      const commandLine =
+        options?.commandLine ?? (await this.getProcessCommandLine(pid)).commandLine;
 
       if (commandLine) {
         const match = commandLine.match(/--remote-debugging-port=(\d+)/);
-        if (match && match[1]) {
+        if (match?.[1]) {
           return parseInt(match[1], 10);
         }
       }
@@ -331,7 +385,7 @@ export class LinuxProcessManager {
       // Check listening ports for the process
       const { stdout } = await execAsync(
         `ss -tlnp 2>/dev/null | grep "pid=${pid}" || netstat -tlnp 2>/dev/null | grep "${pid}" || true`,
-        { maxBuffer: 1024 * 1024 }
+        { maxBuffer: 1024 * 1024 },
       );
 
       // Common debug ports
@@ -354,7 +408,7 @@ export class LinuxProcessManager {
   async launchWithDebug(
     executablePath: string,
     debugPort: number = DEFAULT_DEBUG_PORT,
-    args: string[] = []
+    args: string[] = [],
   ): Promise<ProcessInfo | null> {
     try {
       const debugArgs = [`--remote-debugging-port=${debugPort}`, ...args];
@@ -365,11 +419,15 @@ export class LinuxProcessManager {
       });
 
       child.unref();
+      ProcessRegistry.register(child);
 
-      // Wait for process to start
-      await new Promise(resolve => setTimeout(resolve, PROCESS_LAUNCH_WAIT_MS));
+      await new Promise((resolve) => setTimeout(resolve, PROCESS_LAUNCH_WAIT_MS));
 
-      const process = await this.getProcessByPid(child.pid || 0);
+      if (!child.pid) {
+        logger.error(`Failed to spawn process: PID is undefined for ${executablePath}`);
+        return null;
+      }
+      const process = await this.getProcessByPid(child.pid);
 
       logger.info(`Launched process with debug port ${debugPort}:`, {
         pid: child.pid,

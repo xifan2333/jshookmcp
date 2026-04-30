@@ -1,4 +1,14 @@
-import { EncodingToolHandlersParsers } from '@server/domains/encoding/handlers.impl.core.runtime.parsers';
+/**
+ * Encoding domain — composition facade.
+ *
+ * All utility functions extracted to ./handlers/shared.ts.
+ * Handler methods call those functions directly instead of inheriting from a base class.
+ */
+
+import type { CodeCollector } from '@server/domains/shared/modules';
+import { parseProtobufMessage } from '@server/domains/encoding/encoding-protobuf';
+import { decodeMsgPack } from '@server/domains/encoding/encoding-msgpack';
+import { argString, argNumber, argEnum } from '@server/domains/shared/parse-args';
 import {
   DECODE_ENCODING_SET,
   DETECT_SOURCE_SET,
@@ -6,40 +16,112 @@ import {
   INPUT_FORMAT_SET,
   OUTPUT_ENCODING_SET,
   OUTPUT_FORMAT_SET,
-  type DecodeEncoding,
-  type DetectSource,
-  type EntropySource,
-  type InputFormat,
-  type OutputEncoding,
-  type OutputFormat,
-} from '@server/domains/encoding/handlers.impl.core.runtime.shared';
+  ok,
+  fail,
+  decodeHexString,
+  decodeBase64String,
+  decodeBinaryAuto,
+  looksLikeBase64,
+  decodeUrl,
+  encodeUrlBytes,
+  previewHex,
+  hexDump,
+  renderDecodedOutput,
+  resolveBufferBySource,
+  resolveRequestBodyFromActivePage,
+  detectMagicFormats,
+  detectStructuredFormats,
+  detectEncodingSignals,
+  calculateShannonEntropy,
+  calculateByteFrequency,
+  calculateBlockEntropies,
+  assessEntropy,
+  tryParseJson,
+} from './handlers/shared';
 
-export class EncodingToolHandlers extends EncodingToolHandlersParsers {
+// Re-export shared types for backward compat
+export type {
+  DetectSource,
+  EntropySource,
+  DecodeEncoding,
+  OutputFormat,
+  InputFormat,
+  OutputEncoding,
+  EntropyAssessment,
+  MagicSignature,
+  ByteFrequencyEntry,
+} from './handlers/shared';
+export {
+  MAGIC_SIGNATURES,
+  DETECT_SOURCE_SET,
+  ENTROPY_SOURCE_SET,
+  DECODE_ENCODING_SET,
+  OUTPUT_FORMAT_SET,
+  INPUT_FORMAT_SET,
+  OUTPUT_ENCODING_SET,
+} from './handlers/shared';
+
+type ResponseBodyPayload = {
+  body: string;
+  base64Encoded: boolean;
+};
+
+type ResponseBodyResolver = (requestId: string) => Promise<ResponseBodyPayload | null>;
+
+export class EncodingToolHandlers {
+  protected collector: CodeCollector;
+  protected responseBodyResolver?: ResponseBodyResolver;
+
+  constructor(collector: CodeCollector, responseBodyResolver?: ResponseBodyResolver) {
+    this.collector = collector;
+    this.responseBodyResolver = responseBodyResolver;
+  }
+
+  private async resolveCapturedRequestBody(requestId: string): Promise<Buffer | null> {
+    if (this.responseBodyResolver) {
+      try {
+        const payload = await this.responseBodyResolver(requestId);
+        if (payload && typeof payload.body === 'string') {
+          if (payload.base64Encoded) {
+            return Buffer.from(payload.body, 'base64');
+          }
+
+          const maybeBase64 = payload.body.trim();
+          if (looksLikeBase64(maybeBase64)) {
+            return Buffer.from(maybeBase64, 'base64');
+          }
+
+          return Buffer.from(payload.body, 'utf8');
+        }
+      } catch {
+        // Fall through to page-captured body resolution.
+      }
+    }
+
+    return resolveRequestBodyFromActivePage(this.collector, requestId);
+  }
+
   async handleBinaryDetectFormat(args: Record<string, unknown>) {
     try {
-      const sourceRaw = (args.source as string | undefined) ?? 'raw';
-      if (!DETECT_SOURCE_SET.has(sourceRaw as DetectSource)) {
-        throw new Error(`Invalid source: ${sourceRaw}`);
-      }
-      const source = sourceRaw as DetectSource;
-      const data = typeof args.data === 'string' ? args.data : undefined;
-      const filePath = typeof args.filePath === 'string' ? args.filePath : undefined;
-      const requestId = typeof args.requestId === 'string' ? args.requestId : undefined;
+      const source = argEnum(args, 'source', DETECT_SOURCE_SET, 'raw');
+      const data = argString(args, 'data');
+      const filePath = argString(args, 'filePath');
+      const requestId = argString(args, 'requestId');
 
       let buffer: Buffer | null = null;
       let requestBodyUsed = false;
 
       if (source === 'raw' && requestId) {
-        buffer = await this.resolveRequestBodyFromActivePage(requestId);
+        buffer = await this.resolveCapturedRequestBody(requestId);
         requestBodyUsed = buffer !== null;
       }
 
       if (!buffer) {
-        if (source !== 'file' && !data) {
-          throw new Error('data is required for non-file source when requestId payload is unavailable');
-        }
-
-        buffer = await this.resolveBufferBySource({
+        if (source !== 'file' && !data)
+          throw new Error(
+            'data is required for non-file source when requestId payload is unavailable',
+          );
+        buffer = await resolveBufferBySource({
           source,
           data,
           filePath,
@@ -47,91 +129,64 @@ export class EncodingToolHandlers extends EncodingToolHandlersParsers {
         });
       }
 
-      const entropy = this.calculateShannonEntropy(buffer);
-      const magicFormats = this.detectMagicFormats(buffer);
-      const encodingSignals = this.detectEncodingSignals(source, data, buffer);
-      const structuredFormats = this.detectStructuredFormats(buffer);
-      const assessment = this.assessEntropy(entropy, buffer);
-
-      return this.ok({
+      const entropy = calculateShannonEntropy(buffer);
+      return ok({
         success: true,
         source,
         requestId: requestId ?? null,
         requestBodyUsed,
         byteLength: buffer.length,
-        previewHex: this.previewHex(buffer, 64),
-        magicFormats,
-        structuredFormats,
-        encodingSignals,
+        previewHex: previewHex(buffer, 64),
+        magicFormats: detectMagicFormats(buffer),
+        structuredFormats: detectStructuredFormats(buffer),
+        encodingSignals: detectEncodingSignals(source, data, buffer),
         entropy,
-        assessment,
-        topBytes: this.calculateByteFrequency(buffer).slice(0, 8),
+        assessment: assessEntropy(entropy, buffer),
+        topBytes: calculateByteFrequency(buffer).slice(0, 8),
       });
     } catch (error) {
-      return this.fail('binary_detect_format', error);
+      return fail('binary_detect_format', error);
     }
   }
 
   async handleBinaryDecode(args: Record<string, unknown>) {
     try {
-      const data = typeof args.data === 'string' ? args.data : '';
-      const encodingRaw = (args.encoding as string | undefined) ?? '';
-      const outputFormatRaw = (args.outputFormat as string | undefined) ?? 'hex';
+      const data = argString(args, 'data', '');
+      const encoding = argEnum(args, 'encoding', DECODE_ENCODING_SET);
+      const outputFormat = argEnum(args, 'outputFormat', OUTPUT_FORMAT_SET, 'hex');
 
-      if (!data) {
-        throw new Error('data is required');
-      }
-      if (!DECODE_ENCODING_SET.has(encodingRaw as DecodeEncoding)) {
-        throw new Error(`Invalid encoding: ${encodingRaw}`);
-      }
-      if (!OUTPUT_FORMAT_SET.has(outputFormatRaw as OutputFormat)) {
-        throw new Error(`Invalid outputFormat: ${outputFormatRaw}`);
-      }
-
-      const encoding = encodingRaw as DecodeEncoding;
-      const outputFormat = outputFormatRaw as OutputFormat;
+      if (!data) throw new Error('data is required');
+      if (!encoding) throw new Error('encoding is required');
 
       if (encoding === 'url') {
-        const decoded = this.decodeUrl(data);
+        const decoded = decodeUrl(data);
         if (outputFormat === 'hex') {
           const raw = Buffer.from(decoded, 'utf8');
-          return this.ok({
+          return ok({
             success: true,
             encoding,
             outputFormat,
             byteLength: raw.length,
             result: raw.toString('hex'),
-            hexDump: this.hexDump(raw),
+            hexDump: hexDump(raw),
           });
         }
-        if (outputFormat === 'utf8') {
-          return this.ok({
-            success: true,
-            encoding,
-            outputFormat,
-            result: decoded,
-          });
-        }
-
-        const parsed = this.tryParseJson(decoded);
-        return this.ok({
-          success: true,
-          encoding,
-          outputFormat,
-          result: parsed ?? { text: decoded },
-        });
+        if (outputFormat === 'utf8')
+          return ok({ success: true, encoding, outputFormat, result: decoded });
+        const parsed = tryParseJson(decoded);
+        return ok({ success: true, encoding, outputFormat, result: parsed ?? { text: decoded } });
       }
 
       const rawBuffer =
         encoding === 'base64'
-          ? this.decodeBase64String(data)
+          ? decodeBase64String(data)
           : encoding === 'hex'
-            ? this.decodeHexString(data)
-            : this.decodeBinaryAuto(data);
+            ? decodeHexString(data)
+            : decodeBinaryAuto(data);
 
       if (encoding === 'protobuf') {
-        const parsed = this.parseProtobufMessage(rawBuffer, 0, 5);
-        return this.renderDecodedOutput({
+        const parsed = parseProtobufMessage(rawBuffer, 0, 5);
+        return renderDecodedOutput({
           encoding,
           outputFormat,
           buffer: rawBuffer,
@@ -144,50 +199,32 @@ export class EncodingToolHandlers extends EncodingToolHandlersParsers {
       }
 
       if (encoding === 'msgpack') {
-        const parsed = this.decodeMsgPack(rawBuffer);
-        return this.renderDecodedOutput({
+        return renderDecodedOutput({
           encoding,
           outputFormat,
           buffer: rawBuffer,
-          jsonValue: parsed,
+          jsonValue: decodeMsgPack(rawBuffer),
         });
       }
 
-      return this.renderDecodedOutput({
-        encoding,
-        outputFormat,
-        buffer: rawBuffer,
-      });
+      return renderDecodedOutput({ encoding, outputFormat, buffer: rawBuffer });
     } catch (error) {
-      return this.fail('binary_decode', error);
+      return fail('binary_decode', error);
     }
   }
 
   async handleBinaryEncode(args: Record<string, unknown>) {
     try {
-      const data = typeof args.data === 'string' ? args.data : '';
-      const inputFormatRaw = (args.inputFormat as string | undefined) ?? '';
-      const outputEncodingRaw = (args.outputEncoding as string | undefined) ?? '';
+      const data = argString(args, 'data', '');
+      const inputFormat = argEnum(args, 'inputFormat', INPUT_FORMAT_SET, 'utf8');
+      const outputEncoding = argEnum(args, 'outputEncoding', OUTPUT_ENCODING_SET, 'base64');
 
-      if (!data) {
-        throw new Error('data is required');
-      }
-      if (!INPUT_FORMAT_SET.has(inputFormatRaw as InputFormat)) {
-        throw new Error(`Invalid inputFormat: ${inputFormatRaw}`);
-      }
-      if (!OUTPUT_ENCODING_SET.has(outputEncodingRaw as OutputEncoding)) {
-        throw new Error(`Invalid outputEncoding: ${outputEncodingRaw}`);
-      }
-
-      const inputFormat = inputFormatRaw as InputFormat;
-      const outputEncoding = outputEncodingRaw as OutputEncoding;
+      if (!data) throw new Error('data is required');
 
       let buffer: Buffer;
-      if (inputFormat === 'utf8') {
-        buffer = Buffer.from(data, 'utf8');
-      } else if (inputFormat === 'hex') {
-        buffer = this.decodeHexString(data);
-      } else {
+      if (inputFormat === 'utf8') buffer = Buffer.from(data, 'utf8');
+      else if (inputFormat === 'hex') buffer = decodeHexString(data);
+      else {
         const parsed = JSON.parse(data) as unknown;
         buffer = Buffer.from(JSON.stringify(parsed), 'utf8');
       }
@@ -197,76 +234,54 @@ export class EncodingToolHandlers extends EncodingToolHandlersParsers {
           ? buffer.toString('base64')
           : outputEncoding === 'hex'
             ? buffer.toString('hex')
-            : this.encodeUrlBytes(buffer);
+            : encodeUrlBytes(buffer);
 
-      return this.ok({
-        success: true,
-        inputFormat,
-        outputEncoding,
-        byteLength: buffer.length,
-        output,
-      });
+      return ok({ success: true, inputFormat, outputEncoding, byteLength: buffer.length, output });
     } catch (error) {
-      return this.fail('binary_encode', error);
+      return fail('binary_encode', error);
     }
   }
 
   async handleBinaryEntropyAnalysis(args: Record<string, unknown>) {
     try {
-      const sourceRaw = (args.source as string | undefined) ?? 'raw';
-      if (!ENTROPY_SOURCE_SET.has(sourceRaw as EntropySource)) {
-        throw new Error(`Invalid source: ${sourceRaw}`);
-      }
-      const source = sourceRaw as EntropySource;
-      const data = typeof args.data === 'string' ? args.data : undefined;
-      const filePath = typeof args.filePath === 'string' ? args.filePath : undefined;
+      const source = argEnum(args, 'source', ENTROPY_SOURCE_SET, 'raw');
+      const data = argString(args, 'data');
+      const filePath = argString(args, 'filePath');
 
-      if (source !== 'file' && !data) {
-        throw new Error('data is required for non-file source');
-      }
+      if (source !== 'file' && !data) throw new Error('data is required for non-file source');
 
-      const blockSizeRaw = typeof args.blockSize === 'number' ? args.blockSize : 256;
+      const blockSizeRaw = argNumber(args, 'blockSize', 256);
       const blockSize = Math.max(16, Math.min(8192, Math.trunc(blockSizeRaw || 256)));
 
-      const buffer = await this.resolveBufferBySource({
-        source,
-        data,
-        filePath,
-      });
+      const buffer = await resolveBufferBySource({ source, data, filePath });
+      const overallEntropy = calculateShannonEntropy(buffer);
 
-      const overallEntropy = this.calculateShannonEntropy(buffer);
-      const blockEntropies = this.calculateBlockEntropies(buffer, blockSize);
-      const byteFrequency = this.calculateByteFrequency(buffer).slice(0, 20);
-      const assessment = this.assessEntropy(overallEntropy, buffer);
-
-      return this.ok({
+      return ok({
         success: true,
         source,
         byteLength: buffer.length,
         blockSize,
         overallEntropy,
-        blockEntropies,
-        byteFrequency,
-        assessment,
+        blockEntropies: calculateBlockEntropies(buffer, blockSize),
+        byteFrequency: calculateByteFrequency(buffer).slice(0, 20),
+        assessment: assessEntropy(overallEntropy, buffer),
       });
     } catch (error) {
-      return this.fail('binary_entropy_analysis', error);
+      return fail('binary_entropy_analysis', error);
     }
   }
 
   async handleProtobufDecodeRaw(args: Record<string, unknown>) {
     try {
-      const data = typeof args.data === 'string' ? args.data : '';
-      if (!data) {
-        throw new Error('data is required');
-      }
+      const data = argString(args, 'data', '');
+      if (!data) throw new Error('data is required');
 
-      const maxDepthRaw = typeof args.maxDepth === 'number' ? args.maxDepth : 5;
+      const maxDepthRaw = argNumber(args, 'maxDepth', 5);
       const maxDepth = Math.max(1, Math.min(20, Math.trunc(maxDepthRaw || 5)));
-      const buffer = this.decodeBase64String(data);
-      const parsed = this.parseProtobufMessage(buffer, 0, maxDepth);
+      const buffer = decodeBase64String(data);
+      const parsed = parseProtobufMessage(buffer, 0, maxDepth);
 
-      return this.ok({
+      return ok({
         success: parsed.error === undefined,
         byteLength: buffer.length,
         maxDepth,
@@ -275,7 +290,7 @@ export class EncodingToolHandlers extends EncodingToolHandlersParsers {
         error: parsed.error ?? null,
       });
     } catch (error) {
-      return this.fail('protobuf_decode_raw', error);
+      return fail('protobuf_decode_raw', error);
     }
   }
 }

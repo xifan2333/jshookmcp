@@ -1,19 +1,19 @@
-import type { ApplyResult, TransformKind } from '@server/domains/transform/handlers.impl.transform-base';
+import type {
+  ApplyResult,
+  TransformKind,
+} from '@server/domains/transform/handlers.impl.transform-base';
 import {
   DEAD_CODE_IF_FALSE,
   DEAD_CODE_IF_FALSE_WITH_ELSE,
-  MAX_LCS_CELLS,
   NUMERIC_BINARY_EXPR,
   STRING_CONCAT_EXPR,
   STRING_LITERAL_EXPR,
+  TransformLimit,
   TransformToolHandlersBase,
 } from '@server/domains/transform/handlers.impl.transform-base';
 
 export class TransformToolHandlersOps extends TransformToolHandlersBase {
-  protected resolveTransformsForApply(
-    chainName: string,
-    transformsRaw: unknown
-  ): TransformKind[] {
+  protected resolveTransformsForApply(chainName: string, transformsRaw: unknown): TransformKind[] {
     if (chainName.length > 0) {
       const chain = this.chains.get(chainName);
       if (!chain) {
@@ -95,7 +95,7 @@ export class TransformToolHandlersOps extends TransformToolHandlersBase {
           }
 
           return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(12)));
-        }
+        },
       );
 
       const stringFolded = numericFolded.replace(
@@ -104,7 +104,7 @@ export class TransformToolHandlersOps extends TransformToolHandlersBase {
           const quote = q1 === q2 ? q1 : "'";
           const merged = `${left}${right}`;
           return `${quote}${this.escapeStringContent(merged, quote)}${quote}`;
-        }
+        },
       );
 
       if (stringFolded === current) {
@@ -128,7 +128,7 @@ export class TransformToolHandlersOps extends TransformToolHandlersBase {
   protected transformDeadCodeRemove(code: string): string {
     const withElseSimplified = code.replace(
       DEAD_CODE_IF_FALSE_WITH_ELSE,
-      (_full, _ifBody: string, elseBody: string) => elseBody
+      (_full, _ifBody: string, elseBody: string) => elseBody,
     );
     return withElseSimplified.replace(DEAD_CODE_IF_FALSE, '');
   }
@@ -164,7 +164,7 @@ export class TransformToolHandlersOps extends TransformToolHandlersBase {
           .join('\n');
 
         return rebuilt.length > 0 ? rebuilt : _full;
-      }
+      },
     );
   }
 
@@ -191,19 +191,22 @@ export class TransformToolHandlersOps extends TransformToolHandlersBase {
       counter += 1;
     }
 
-    return code.replace(/\b([A-Za-z])\b/g, (token: string, identifier: string, offset: number, full: string) => {
-      const replacement = renameMap.get(identifier);
-      if (!replacement) {
-        return token;
-      }
+    return code.replace(
+      /\b([A-Za-z])\b/g,
+      (token: string, identifier: string, offset: number, full: string) => {
+        const replacement = renameMap.get(identifier);
+        if (!replacement) {
+          return token;
+        }
 
-      const prev = offset > 0 ? full[offset - 1] : '';
-      if (prev === '.' || prev === '\'' || prev === '"' || prev === '`' || prev === '$') {
-        return token;
-      }
+        const prev = offset > 0 ? full[offset - 1] : '';
+        if (prev === '.' || prev === "'" || prev === '"' || prev === '`' || prev === '$') {
+          return token;
+        }
 
-      return replacement;
-    });
+        return replacement;
+      },
+    );
   }
 
   protected buildDiff(original: string, transformed: string): string {
@@ -214,7 +217,7 @@ export class TransformToolHandlersOps extends TransformToolHandlersBase {
     const oldLines = original.split('\n');
     const newLines = transformed.split('\n');
 
-    if (oldLines.length * newLines.length > MAX_LCS_CELLS) {
+    if (oldLines.length * newLines.length > TransformLimit.MAX_LCS_CELLS) {
       return this.buildFallbackDiff(oldLines, newLines);
     }
 
@@ -277,11 +280,7 @@ export class TransformToolHandlersOps extends TransformToolHandlersBase {
 
     let oldEnd = oldLines.length - 1;
     let newEnd = newLines.length - 1;
-    while (
-      oldEnd >= start &&
-      newEnd >= start &&
-      oldLines[oldEnd] === newLines[newEnd]
-    ) {
+    while (oldEnd >= start && newEnd >= start && oldLines[oldEnd] === newLines[newEnd]) {
       oldEnd -= 1;
       newEnd -= 1;
     }
@@ -291,6 +290,4 @@ export class TransformToolHandlersOps extends TransformToolHandlersBase {
 
     return [...removed, ...added].join('\n');
   }
-
-
 }

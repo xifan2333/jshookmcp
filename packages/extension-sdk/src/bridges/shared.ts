@@ -102,7 +102,7 @@ export async function checkExternalCommand(
     const { stdout, stderr } = await execFileAsync(command, versionArgs, {
       timeout: 10_000,
     });
-    const version = (stdout || stderr).trim().split('\n')[0] ?? '';
+    const version = (stdout || stderr).trim().split('\n')[0];
     return toTextResponse({
       success: true,
       tool: label,
@@ -252,17 +252,15 @@ export async function requestJson(
   bodyObj?: Record<string, unknown>,
   timeoutMs = 15_000,
 ): Promise<HttpJsonResult> {
-  const body = bodyObj
-    ? new URLSearchParams(bodyObj as Record<string, string>).toString()
-    : undefined;
+  const body = bodyObj ? JSON.stringify(bodyObj) : undefined;
 
   const response = await fetch(url, {
     method,
     headers: {
       Accept: 'application/json',
-      ...(body ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
-    body,
+    ...(body === undefined ? {} : { body }),
     signal: AbortSignal.timeout(timeoutMs),
   });
 

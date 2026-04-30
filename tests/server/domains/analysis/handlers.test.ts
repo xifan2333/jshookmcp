@@ -1,8 +1,50 @@
+import { parseJson } from '@tests/server/domains/shared/mock-factories';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreAnalysisHandlers } from '@server/domains/analysis/handlers';
 
-function parseJson(response: any) {
-  return JSON.parse(response.content[0].text);
+const webcrackState = vi.hoisted(() => ({
+  runWebcrack: vi.fn<(...args: any[]) => Promise<Record<string, unknown>>>(async () => ({
+    applied: true,
+    code: 'decoded-bundle',
+    bundle: {
+      type: 'webpack',
+      entryId: '0',
+      moduleCount: 1,
+      truncated: false,
+      modules: [{ id: '0', path: './index.js', isEntry: true, size: 12, code: 'decoded-bundle' }],
+    },
+    savedTo: 'artifacts/webcrack',
+    optionsUsed: { jsx: true, mangle: false, unminify: true, unpack: true },
+  })),
+}));
+
+vi.mock('@modules/deobfuscator/webcrack', () => ({
+  runWebcrack: webcrackState.runWebcrack,
+}));
+
+interface BaseResponse {
+  success?: boolean;
+  error?: string;
+  message?: string;
+  engine?: string;
+  optionsUsed?: Record<string, unknown>;
+}
+
+interface DeobfuscateResponse extends BaseResponse {
+  code?: string;
+}
+
+interface ManageHooksResponse extends BaseResponse {
+  id?: string;
+}
+
+interface AdvancedDeobfuscateResponse extends BaseResponse {
+  code?: string;
+  astOptimized?: boolean;
+}
+
+interface WebcrackUnpackResponse extends BaseResponse {
+  bundle?: Record<string, unknown>;
 }
 
 describe('CoreAnalysisHandlers', () => {
@@ -11,7 +53,6 @@ describe('CoreAnalysisHandlers', () => {
     scriptManager: { init: vi.fn(), searchInScripts: vi.fn(), extractFunctionTree: vi.fn() },
     deobfuscator: { deobfuscate: vi.fn() },
     advancedDeobfuscator: { deobfuscate: vi.fn() },
-    astOptimizer: { optimize: vi.fn((code: string) => `OPT:${code}`) },
     obfuscationDetector: { detect: vi.fn(), generateReport: vi.fn() },
     analyzer: { understand: vi.fn() },
     cryptoDetector: { detect: vi.fn() },
@@ -21,42 +62,81 @@ describe('CoreAnalysisHandlers', () => {
       getHookRecords: vi.fn(),
       clearHookRecords: vi.fn(),
     },
-  } as any;
+  };
 
   let handlers: CoreAnalysisHandlers;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    handlers = new CoreAnalysisHandlers(deps);
+    webcrackState.runWebcrack.mockClear();
+    handlers = new CoreAnalysisHandlers(
+      deps as unknown as ConstructorParameters<typeof CoreAnalysisHandlers>[0],
+    );
   });
 
   it('rejects deobfuscate when code is missing', async () => {
-    const body = parseJson(await handlers.handleDeobfuscate({}));
+    const body = parseJson<BaseResponse>(await handlers.handleDeobfuscate({}));
     expect(body.success).toBe(false);
     expect(body.error).toContain('code is required');
   });
 
   it('delegates deobfuscate to deobfuscator', async () => {
     deps.deobfuscator.deobfuscate.mockResolvedValue({ success: true, code: 'x' });
-    const body = parseJson(
-      await handlers.handleDeobfuscate({ code: 'a()', llm: 'provider-a' as any, aggressive: true })
+    const body = parseJson<DeobfuscateResponse>(
+      await handlers.handleDeobfuscate({
+        code: 'a()',
+        aggressive: true,
+      }),
     );
     expect(deps.deobfuscator.deobfuscate).toHaveBeenCalledWith({
       code: 'a()',
-      llm: 'provider-a',
       aggressive: true,
     });
     expect(body.success).toBe(true);
   });
 
+  it('passes webcrack-specific options through deobfuscate', async () => {
+    deps.deobfuscator.deobfuscate.mockResolvedValue({ success: true, code: 'decoded' });
+
+    await handlers.handleDeobfuscate({
+      code: 'bundle',
+      unpack: false,
+      unminify: false,
+      jsx: false,
+      mangle: true,
+      outputDir: 'artifacts/deobf',
+      forceOutput: true,
+      includeModuleCode: true,
+      maxBundleModules: 10,
+      mappings: [
+        { path: './main.js', pattern: 'bootstrap', matchType: 'includes', target: 'code' },
+      ],
+    });
+
+    expect(deps.deobfuscator.deobfuscate).toHaveBeenCalledWith({
+      code: 'bundle',
+      unpack: false,
+      unminify: false,
+      jsx: false,
+      mangle: true,
+      outputDir: 'artifacts/deobf',
+      forceOutput: true,
+      includeModuleCode: true,
+      maxBundleModules: 10,
+      mappings: [
+        { path: './main.js', pattern: 'bootstrap', matchType: 'includes', target: 'code' },
+      ],
+    });
+  });
+
   it('creates hook with default action in manage hooks', async () => {
     deps.hookManager.createHook.mockResolvedValue({ success: true, id: 'h1' });
-    const body = parseJson(
+    const body = parseJson<ManageHooksResponse>(
       await handlers.handleManageHooks({
         action: 'create',
         target: 'fetch',
         type: 'fetch',
-      })
+      }),
     );
     expect(deps.hookManager.createHook).toHaveBeenCalledWith({
       target: 'fetch',
@@ -69,37 +149,113 @@ describe('CoreAnalysisHandlers', () => {
 
   it('returns graceful error for unknown hook action', async () => {
     const result = await handlers.handleManageHooks({ action: 'nope' });
-    const body = parseJson(result);
+    const body = parseJson<BaseResponse>(result);
     expect(body.success).toBe(false);
     expect(body.message).toMatch(/Unknown hook action/);
   });
 
-  it('applies AST optimization in advanced deobfuscate', async () => {
-    deps.advancedDeobfuscator.deobfuscate.mockResolvedValue({ code: 'raw', success: true });
-    const body = parseJson(
-      await handlers.handleAdvancedDeobfuscate({
-        code: 'obf',
-        detectOnly: false,
-        useASTOptimization: true,
-      })
-    );
-    expect(deps.astOptimizer.optimize).toHaveBeenCalledWith('raw');
-    expect(body.code).toBe('OPT:raw');
-    expect(body.astOptimized).toBe(true);
-  });
+  it('delegates advanced deobfuscate directly to webcrack-backed implementation', async () => {
+    deps.advancedDeobfuscator.deobfuscate.mockResolvedValue({
+      code: 'raw',
+      success: true,
+      astOptimized: false,
+      warnings: [
+        'useASTOptimization is deprecated and ignored; legacy AST post-processing has been removed.',
+      ],
+    });
 
-  it('skips AST optimization when detectOnly is true', async () => {
-    deps.advancedDeobfuscator.deobfuscate.mockResolvedValue({ code: 'raw2', success: true });
-    const body = parseJson(
-      await handlers.handleAdvancedDeobfuscate({
+    const body = parseJson<AdvancedDeobfuscateResponse>(
+      await handlers.handleDeobfuscate({
         code: 'obf',
-        detectOnly: true,
+        engine: 'webcrack',
         useASTOptimization: true,
-      })
+        aggressiveVM: true,
+        timeout: 3210,
+        unpack: false,
+      }),
     );
-    expect(deps.astOptimizer.optimize).not.toHaveBeenCalled();
-    expect(body.code).toBe('raw2');
+
+    expect(deps.advancedDeobfuscator.deobfuscate).toHaveBeenCalledWith({
+      code: 'obf',
+      useASTOptimization: true,
+      aggressiveVM: true,
+      timeout: 3210,
+      unpack: false,
+    });
+    expect(body.code).toBe('raw');
     expect(body.astOptimized).toBe(false);
   });
-});
 
+  it('does not inject deprecated defaults when advanced args are omitted', async () => {
+    deps.deobfuscator.deobfuscate.mockResolvedValue({ code: 'raw2', success: true });
+
+    await handlers.handleDeobfuscate({ code: 'obf' });
+
+    expect(deps.deobfuscator.deobfuscate).toHaveBeenCalledWith({
+      code: 'obf',
+    });
+  });
+
+  it('runs webcrack_unpack directly and returns bundle details', async () => {
+    const response = parseJson<WebcrackUnpackResponse>(
+      await handlers.handleWebcrackUnpack({
+        code: 'bundle',
+        includeModuleCode: true,
+        maxBundleModules: 5,
+      }),
+    );
+
+    expect(response.success).toBe(true);
+    expect(response.engine).toBe('webcrack');
+    expect(response.optionsUsed).toBeDefined();
+    expect(webcrackState.runWebcrack).toHaveBeenCalledWith('bundle', {
+      unpack: true,
+      unminify: true,
+      jsx: true,
+      mangle: false,
+      includeModuleCode: true,
+      maxBundleModules: 5,
+    });
+  });
+
+  it('returns structured error when webcrack_unpack fails', async () => {
+    webcrackState.runWebcrack.mockResolvedValueOnce({
+      applied: false,
+      code: 'original-code',
+      optionsUsed: { jsx: true, mangle: false, unminify: true, unpack: true },
+      reason: 'webcrack requires Node.js 20.19+ or 22.12+; current runtime is 20.0.0',
+    });
+
+    const response = parseJson<BaseResponse>(
+      await handlers.handleWebcrackUnpack({ code: 'original-code' }),
+    );
+
+    expect(response.success).toBe(false);
+    expect(response.error).toBe(
+      'webcrack requires Node.js 20.19+ or 22.12+; current runtime is 20.0.0',
+    );
+    expect(response.optionsUsed).toEqual({
+      jsx: true,
+      mangle: false,
+      unminify: true,
+      unpack: true,
+    });
+    expect(response.engine).toBe('webcrack');
+  });
+
+  it('returns structured error when webcrack_unpack fails without reason', async () => {
+    webcrackState.runWebcrack.mockResolvedValueOnce({
+      applied: false,
+      code: 'original-code',
+      optionsUsed: { jsx: true, mangle: false, unminify: true, unpack: true },
+    } as any);
+
+    const response = parseJson<BaseResponse>(
+      await handlers.handleWebcrackUnpack({ code: 'original-code' }),
+    );
+
+    expect(response.success).toBe(false);
+    expect(response.error).toBe('webcrack execution failed');
+    expect(response.engine).toBe('webcrack');
+  });
+});

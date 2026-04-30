@@ -29,7 +29,7 @@ export async function setBreakpointByUrlCore(
     lineNumber: number;
     columnNumber?: number;
     condition?: string;
-  }
+  },
 ): Promise<BreakpointInfo> {
   const coreCtx = asBreakpointsCoreContext(ctx);
 
@@ -37,8 +37,12 @@ export async function setBreakpointByUrlCore(
     try {
       await coreCtx.ensureSession();
     } catch (err) {
-      logger.warn(`Debugger auto-reconnect failed: ${err instanceof Error ? err.message : String(err)}`);
-      throw new PrerequisiteError('Debugger is not enabled and auto-reconnect failed. Call init() or enable() first.');
+      logger.warn(
+        `Debugger auto-reconnect failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      throw new PrerequisiteError(
+        'Debugger is not enabled and auto-reconnect failed. Call init() or enable() first.',
+      );
     }
   }
 
@@ -55,12 +59,15 @@ export async function setBreakpointByUrlCore(
   }
 
   try {
-    const result = await coreCtx.cdpSession!.send<SetBreakpointResult>('Debugger.setBreakpointByUrl', {
-      url: params.url,
-      lineNumber: params.lineNumber,
-      columnNumber: params.columnNumber,
-      condition: params.condition,
-    });
+    const result = await coreCtx.cdpSession!.send<SetBreakpointResult>(
+      'Debugger.setBreakpointByUrl',
+      {
+        url: params.url,
+        lineNumber: params.lineNumber,
+        columnNumber: params.columnNumber,
+        condition: params.condition,
+      },
+    );
 
     const breakpointInfo: BreakpointInfo = {
       breakpointId: result.breakpointId,
@@ -96,7 +103,7 @@ export async function setBreakpointCore(
     lineNumber: number;
     columnNumber?: number;
     condition?: string;
-  }
+  },
 ): Promise<BreakpointInfo> {
   const coreCtx = asBreakpointsCoreContext(ctx);
 
@@ -104,8 +111,12 @@ export async function setBreakpointCore(
     try {
       await coreCtx.ensureSession();
     } catch (err) {
-      logger.warn(`Debugger auto-reconnect failed: ${err instanceof Error ? err.message : String(err)}`);
-      throw new PrerequisiteError('Debugger is not enabled and auto-reconnect failed. Call init() or enable() first.');
+      logger.warn(
+        `Debugger auto-reconnect failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      throw new PrerequisiteError(
+        'Debugger is not enabled and auto-reconnect failed. Call init() or enable() first.',
+      );
     }
   }
 
@@ -169,7 +180,9 @@ export async function removeBreakpointCore(ctx: unknown, breakpointId: string): 
   }
 
   if (!coreCtx.breakpoints.has(breakpointId)) {
-    throw new Error(`Breakpoint not found: ${breakpointId}. Use listBreakpoints() to see active breakpoints.`);
+    throw new Error(
+      `Breakpoint not found: ${breakpointId}. Use listBreakpoints() to see active breakpoints.`,
+    );
   }
 
   try {

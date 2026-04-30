@@ -1,23 +1,10 @@
 export interface Config {
-  llm: LLMConfig;
   puppeteer: PuppeteerConfig;
   mcp: MCPConfig;
   cache: CacheConfig;
+  paths: PathsConfig;
   performance: PerformanceConfig;
-}
-
-export interface LLMConfig {
-  provider: 'openai' | 'anthropic';
-  openai?: {
-    apiKey: string;
-    model: string;
-    baseURL?: string;
-  };
-  anthropic?: {
-    apiKey: string;
-    model: string;
-    baseURL?: string;
-  };
+  search: SearchConfig;
 }
 
 export interface PuppeteerConfig {
@@ -44,7 +31,50 @@ export interface CacheConfig {
   ttl: number;
 }
 
+export interface PathsConfig {
+  screenshotDir: string;
+  captchaScreenshotDir: string;
+  debuggerSessionsDir: string;
+  extensionRegistryDir: string;
+  tlsKeyLogDir: string;
+  registryCacheDir: string;
+}
+
 export interface PerformanceConfig {
   maxConcurrentAnalysis: number;
   maxCodeSizeMB: number;
+}
+
+export interface SearchConfig {
+  queryCategoryProfiles: SearchQueryCategoryProfileConfig[];
+  cjkQueryAliases: SearchCjkQueryAliasConfig[];
+  intentToolBoostRules: SearchIntentToolBoostRuleConfig[];
+  vectorEnabled?: boolean;
+  vectorModelId?: string;
+  vectorCosineWeight?: number;
+  vectorDynamicWeight?: boolean;
+}
+
+export interface SearchQueryCategoryProfileConfig {
+  pattern: string;
+  flags?: string;
+  domainBoosts: Array<{
+    domain: string;
+    weight: number;
+  }>;
+}
+
+export interface SearchCjkQueryAliasConfig {
+  pattern: string;
+  flags?: string;
+  tokens: string[];
+}
+
+export interface SearchIntentToolBoostRuleConfig {
+  pattern: string;
+  flags?: string;
+  boosts: Array<{
+    tool: string;
+    bonus: number;
+  }>;
 }

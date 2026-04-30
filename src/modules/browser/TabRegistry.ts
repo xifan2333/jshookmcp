@@ -82,10 +82,7 @@ export class TabRegistry<PageLike = unknown> {
    * - Index updates are applied
    * Returns the full tab list.
    */
-  reconcilePages(
-    pages: PageLike[],
-    metaList: PageMeta[]
-  ): TabDescriptor<PageLike>[] {
+  reconcilePages(pages: PageLike[], metaList: PageMeta[]): TabDescriptor<PageLike>[] {
     const activeIds = new Set<string>();
 
     for (let i = 0; i < pages.length; i++) {
@@ -190,7 +187,9 @@ export class TabRegistry<PageLike = unknown> {
 
   /** Set the current page by pageId. */
   setCurrentPageId(pageId: string): boolean {
-    if (!this.tabsById.has(pageId)) return false;
+    const entry = this.tabsById.get(pageId);
+    // Reject stale pages to maintain state consistency
+    if (!entry || entry.stale) return false;
     this.currentPageId = pageId;
     return true;
   }
@@ -259,7 +258,8 @@ export class TabRegistry<PageLike = unknown> {
       url: current?.meta.url ?? null,
       title: current?.meta.title ?? null,
       tabIndex: current?.meta.index ?? null,
-      pageId: this.currentPageId,
+      // Return null pageId when no valid current page exists
+      pageId: current ? this.currentPageId : null,
     };
   }
 
@@ -280,7 +280,7 @@ export class TabRegistry<PageLike = unknown> {
         });
       }
     }
-    return result.sort((a, b) => a.index - b.index);
+    return result.toSorted((a, b) => a.index - b.index);
   }
 
   /** List all tabs including stale ones. */
@@ -298,10 +298,10 @@ export class TabRegistry<PageLike = unknown> {
         stale: entry.stale,
       });
     }
-    return result.sort((a, b) => a.index - b.index);
+    return result.toSorted((a, b) => a.index - b.index);
   }
 
-  // --- Shared context (migrated from TabWorkflowHandlers) ---
+  // ── Shared context (migrated from TabWorkflowHandlers) ──
 
   setSharedContext(key: string, value: unknown): void {
     this.sharedContext.set(key, value);
@@ -330,7 +330,7 @@ export class TabRegistry<PageLike = unknown> {
     this.currentPageId = null;
   }
 
-  // --- Internal helpers ---
+  // ── Internal helpers ──
 
   private getAliasesForPageId(pageId: string): string[] {
     const aliases: string[] = [];

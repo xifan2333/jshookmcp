@@ -1,7 +1,15 @@
-import type { CDPSession } from 'rebrowser-puppeteer-core';
+import type { CDPSession, Page } from 'rebrowser-puppeteer-core';
 import type { CodeCollector } from '@modules/collector/CodeCollector';
 import { writeFile } from 'node:fs/promises';
+import { setImmediate as waitForImmediate } from 'node:timers/promises';
 import { logger } from '@utils/logger';
+import {
+  evaluateWithTimeout,
+  coverageStartJSWithTimeout,
+  coverageStartCSSWithTimeout,
+  coverageStopJSWithTimeout,
+  coverageStopCSSWithTimeout,
+} from '@modules/collector/PageController';
 import { PrerequisiteError } from '@errors/PrerequisiteError';
 import { cdpLimit } from '@utils/concurrency';
 import { resolveArtifactPath } from '@utils/artifacts';
@@ -83,36 +91,8 @@ interface PerformanceTimelineEntry {
   duration: number;
 }
 
-interface CDPCoverageRange {
-  startOffset: number;
-  endOffset: number;
-  count: number;
-}
-
-interface CDPCoverageFunction {
-  ranges: CDPCoverageRange[];
-}
-
-interface CDPCoverageEntry {
-  url: string;
-  functions: CDPCoverageFunction[];
-}
-
-interface CDPPreciseCoveragePayload {
-  result: CDPCoverageEntry[];
-}
-
 interface CDPHeapSnapshotChunkPayload {
   chunk: string;
-}
-
-interface CDPTracingCompletePayload {
-  stream?: string;
-}
-
-interface CDPIOReadPayload {
-  data?: string;
-  eof: boolean;
 }
 
 interface CDPHeapSamplingNode {
@@ -132,48 +112,18 @@ interface CDPHeapSamplingPayload {
   profile: CDPHeapSamplingProfile;
 }
 
+interface HeapAllocationSummary {
+  functionName: string;
+  url: string;
+  selfSize: number;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isCDPPreciseCoveragePayload(value: unknown): value is CDPPreciseCoveragePayload {
-  if (!isRecord(value) || !Array.isArray(value.result)) {
-    return false;
-  }
-  return value.result.every((entry) => {
-    if (!isRecord(entry) || typeof entry.url !== 'string' || !Array.isArray(entry.functions)) {
-      return false;
-    }
-    return entry.functions.every((func) => {
-      if (!isRecord(func) || !Array.isArray(func.ranges)) {
-        return false;
-      }
-      return func.ranges.every((range) => {
-        return (
-          isRecord(range) &&
-          typeof range.startOffset === 'number' &&
-          typeof range.endOffset === 'number' &&
-          typeof range.count === 'number'
-        );
-      });
-    });
-  });
-}
-
 function isCDPHeapSnapshotChunkPayload(value: unknown): value is CDPHeapSnapshotChunkPayload {
   return isRecord(value) && typeof value.chunk === 'string';
-}
-
-function isCDPTracingCompletePayload(value: unknown): value is CDPTracingCompletePayload {
-  return isRecord(value) && (value.stream === undefined || typeof value.stream === 'string');
-}
-
-function isCDPIOReadPayload(value: unknown): value is CDPIOReadPayload {
-  return (
-    isRecord(value) &&
-    (value.data === undefined || typeof value.data === 'string') &&
-    typeof value.eof === 'boolean'
-  );
 }
 
 function isCDPHeapSamplingNode(value: unknown): value is CDPHeapSamplingNode {
@@ -205,31 +155,152 @@ function isCDPHeapSamplingPayload(value: unknown): value is CDPHeapSamplingPaylo
   return isRecord(value) && isRecord(value.profile) && isCDPHeapSamplingNode(value.profile.head);
 }
 
+async function yieldToEventLoop(): Promise<void> {
+  await waitForImmediate();
+}
+
+function countTraceEvents(traceData: string): number {
+  const eventPattern = /"ph"\s*:/g;
+  let count = 0;
+  while (eventPattern.exec(traceData) !== null) {
+    count++;
+  }
+  return count;
+}
+
+function insertTopAllocation(
+  topAllocations: HeapAllocationSummary[],
+  candidate: HeapAllocationSummary,
+  topN: number,
+): void {
+  if (topN <= 0) {
+    return;
+  }
+
+  if (
+    topAllocations.length === topN &&
+    candidate.selfSize <= topAllocations[topAllocations.length - 1]!.selfSize
+  ) {
+    return;
+  }
+
+  let insertIndex = topAllocations.findIndex((entry) => candidate.selfSize > entry.selfSize);
+  if (insertIndex === -1) {
+    insertIndex = topAllocations.length;
+  }
+  topAllocations.splice(insertIndex, 0, candidate);
+
+  if (topAllocations.length > topN) {
+    topAllocations.length = topN;
+  }
+}
+
+function collectTopHeapAllocations(
+  root: CDPHeapSamplingNode,
+  topN: number,
+): { sampleCount: number; topAllocations: HeapAllocationSummary[] } {
+  const stack: CDPHeapSamplingNode[] = [root];
+  const topAllocations: HeapAllocationSummary[] = [];
+  let sampleCount = 0;
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) {
+      continue;
+    }
+
+    if (node.callFrame) {
+      sampleCount++;
+      insertTopAllocation(
+        topAllocations,
+        {
+          functionName: node.callFrame.functionName || '(anonymous)',
+          url: node.callFrame.url || '',
+          selfSize: node.selfSize || 0,
+        },
+        topN,
+      );
+    }
+
+    if (Array.isArray(node.children)) {
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        const child = node.children[i];
+        if (child) {
+          stack.push(child);
+        }
+      }
+    }
+  }
+
+  return { sampleCount, topAllocations };
+}
+
+async function PING(cdp: CDPSession): Promise<void> {
+  await Promise.race([
+    cdp.send('Runtime.evaluate', { expression: '1', returnByValue: true }),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('cdp_unreachable')), 500)),
+  ]);
+}
+
 export class PerformanceMonitor {
   private cdpSession: CDPSession | null = null;
   private coverageEnabled = false;
   private profilerEnabled = false;
   private tracingEnabled = false;
   private heapSamplingEnabled = false;
+  private coveragePage: Page | null = null;
+  private tracingPage: Page | null = null;
 
   constructor(private collector: CodeCollector) {}
 
   private async ensureCDPSession(): Promise<CDPSession> {
     if (!this.cdpSession) {
       const page = await this.collector.getActivePage();
-      this.cdpSession = await page.createCDPSession();
+      // Wrap session creation so a hanging createCDPSession() cannot block.
+      this.cdpSession = await Promise.race([
+        page.createCDPSession() as Promise<CDPSession>,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('cdp_session_timeout')), 500),
+        ),
+      ]);
+      return this.cdpSession;
     }
-    return this.cdpSession;
+
+    // Pre-flight: verify the existing CDP session is still responsive.
+    // After debugger pause/resume, the session may be in a zombie state where
+    // send() hangs indefinitely without firing 'disconnected'.
+    try {
+      await PING(this.cdpSession);
+      return this.cdpSession;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== 'cdp_unreachable') throw err;
+      logger.warn('PerformanceMonitor CDP session unresponsive, recreating...');
+      try {
+        await this.cdpSession.detach();
+      } catch {
+        /* ignore */
+      }
+      this.cdpSession = null;
+      const page = await this.collector.getActivePage();
+      this.cdpSession = await Promise.race([
+        page.createCDPSession() as Promise<CDPSession>,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('cdp_session_timeout')), 500),
+        ),
+      ]);
+      return this.cdpSession;
+    }
   }
 
   async getPerformanceMetrics(): Promise<PerformanceMetrics> {
     const page = await this.collector.getActivePage();
 
-    const metrics = (await page.evaluate(() => {
+    const metrics = (await evaluateWithTimeout(page, () => {
       const result: Partial<PerformanceMetrics> = {};
 
       const navTiming = performance.getEntriesByType(
-        'navigation'
+        'navigation',
       )[0] as PerformanceNavigationTiming;
       if (navTiming) {
         result.domContentLoaded = navTiming.domContentLoadedEventEnd - navTiming.fetchStart;
@@ -244,7 +315,7 @@ export class PerformanceMonitor {
       }
 
       const lcpEntries = performance.getEntriesByType(
-        'largest-contentful-paint'
+        'largest-contentful-paint',
       ) as LargestContentfulPaintEntryLike[];
       const lastLCP = lcpEntries.at(-1);
       if (lastLCP) {
@@ -253,7 +324,7 @@ export class PerformanceMonitor {
 
       let clsValue = 0;
       const layoutShiftEntries = performance.getEntriesByType(
-        'layout-shift'
+        'layout-shift',
       ) as LayoutShiftEntryLike[];
       for (const entry of layoutShiftEntries) {
         if (!entry.hadRecentInput) {
@@ -285,7 +356,7 @@ export class PerformanceMonitor {
   async getPerformanceTimeline(): Promise<PerformanceTimelineEntry[]> {
     const page = await this.collector.getActivePage();
 
-    const timeline = await page.evaluate(() => {
+    const timeline = await evaluateWithTimeout(page, () => {
       return performance.getEntries().map((entry) => ({
         name: entry.name,
         entryType: entry.entryType,
@@ -302,17 +373,19 @@ export class PerformanceMonitor {
     resetOnNavigation?: boolean;
     reportAnonymousScripts?: boolean;
   }): Promise<void> {
-    const cdp = await this.ensureCDPSession();
-
-    await cdp.send('Profiler.enable');
-    await cdp.send('Profiler.startPreciseCoverage', {
-      callCount: true,
-      detailed: true,
-      allowTriggeredUpdates: false,
-      ...options,
-    });
+    const page = await this.collector.getActivePage();
+    await Promise.all([
+      coverageStartJSWithTimeout(page, {
+        resetOnNavigation: options?.resetOnNavigation,
+        reportAnonymousScripts: options?.reportAnonymousScripts,
+      }),
+      coverageStartCSSWithTimeout(page, {
+        resetOnNavigation: options?.resetOnNavigation,
+      }),
+    ]);
 
     this.coverageEnabled = true;
+    this.coveragePage = page;
     logger.info('Code coverage collection started');
   }
 
@@ -321,46 +394,39 @@ export class PerformanceMonitor {
       throw new PrerequisiteError('Coverage not enabled. Call startCoverage() first.');
     }
 
-    const cdp = await this.ensureCDPSession();
+    const page = this.coveragePage ?? (await this.collector.getActivePage());
+    const [jsCoverageResult, cssCoverageResult] = await Promise.all([
+      coverageStopJSWithTimeout(page),
+      coverageStopCSSWithTimeout(page),
+    ]);
 
-    const coveragePayload = (await cdp.send('Profiler.takePreciseCoverage')) as unknown;
-    if (!isCDPPreciseCoveragePayload(coveragePayload)) {
-      throw new Error('Unexpected Profiler.takePreciseCoverage payload shape');
-    }
-    const { result } = coveragePayload;
-    await cdp.send('Profiler.stopPreciseCoverage');
-    await cdp.send('Profiler.disable');
+    const jsCoverage = jsCoverageResult as Array<{
+      text: string;
+      url: string;
+      ranges: Array<{ start: number; end: number }>;
+    }>;
+    const cssCoverage = cssCoverageResult as Array<{
+      text: string;
+      url: string;
+      ranges: Array<{ start: number; end: number }>;
+    }>;
 
     this.coverageEnabled = false;
+    this.coveragePage = null;
 
-    const coverageInfo: CoverageInfo[] = result.map((entry) => {
-      const totalBytes = entry.functions.reduce((sum: number, func) => {
-        return (
-          sum +
-          func.ranges.reduce((rangeSum: number, range) => {
-            return rangeSum + (range.endOffset - range.startOffset);
-          }, 0)
-        );
-      }, 0);
-
-      const usedBytes = entry.functions.reduce((sum: number, func) => {
-        return (
-          sum +
-          func.ranges.reduce((rangeSum: number, range) => {
-            return range.count > 0 ? rangeSum + (range.endOffset - range.startOffset) : rangeSum;
-          }, 0)
-        );
-      }, 0);
+    const coverageEntries = [...jsCoverage, ...cssCoverage];
+    const coverageInfo: CoverageInfo[] = coverageEntries.map((entry) => {
+      const totalBytes = entry.text.length;
+      const usedBytes = entry.ranges.reduce((sum, range) => sum + (range.end - range.start), 0);
 
       return {
         url: entry.url,
-        ranges: entry.functions.flatMap((func) =>
-          func.ranges.map((range) => ({
-            start: range.startOffset,
-            end: range.endOffset,
-            count: range.count,
-          }))
-        ),
+        text: entry.text,
+        ranges: entry.ranges.map((range) => ({
+          start: range.start,
+          end: range.end,
+          count: 1,
+        })),
         totalBytes,
         usedBytes,
         coveragePercentage: totalBytes > 0 ? (usedBytes / totalBytes) * 100 : 0,
@@ -406,19 +472,19 @@ export class PerformanceMonitor {
     return profile;
   }
 
-  async takeHeapSnapshot(): Promise<string> {
+  async takeHeapSnapshot(): Promise<number> {
     const cdp = await this.ensureCDPSession();
 
     await cdp.send('HeapProfiler.enable');
 
-    let snapshotData = '';
+    let snapshotSize = 0;
 
     // Use a named handler so we can reliably remove it after the snapshot
     const chunkHandler = (params: unknown) => {
       if (!isCDPHeapSnapshotChunkPayload(params)) {
         return;
       }
-      snapshotData += params.chunk;
+      snapshotSize += params.chunk.length;
     };
 
     cdp.on('HeapProfiler.addHeapSnapshotChunk', chunkHandler);
@@ -435,25 +501,21 @@ export class PerformanceMonitor {
     }
 
     logger.success('Heap snapshot taken', {
-      size: snapshotData.length,
+      size: snapshotSize,
     });
 
-    return snapshotData;
+    return snapshotSize;
   }
 
   // ── CDP Tracing (Performance Trace) ──────────────────────────
 
-  async startTracing(options?: {
-    categories?: string[];
-    screenshots?: boolean;
-  }): Promise<void> {
+  async startTracing(options?: { categories?: string[]; screenshots?: boolean }): Promise<void> {
     return cdpLimit(async () => {
       if (this.tracingEnabled) {
         throw new Error('Tracing already in progress. Call stopTracing() first.');
       }
 
-      const cdp = await this.ensureCDPSession();
-
+      const page = await this.collector.getActivePage();
       const categories = options?.categories ?? [
         '-*',
         'devtools.timeline',
@@ -467,15 +529,13 @@ export class PerformanceMonitor {
         ...(options?.screenshots ? ['disabled-by-default-devtools.screenshot'] : []),
       ];
 
-      await cdp.send('Tracing.start', {
-        traceConfig: {
-          includedCategories: categories,
-          excludedCategories: ['*'],
-        },
-        transferMode: 'ReturnAsStream',
+      await page.tracing.start({
+        categories,
+        screenshots: options?.screenshots,
       });
 
       this.tracingEnabled = true;
+      this.tracingPage = page;
       logger.info('Performance tracing started', { categories: categories.length });
     });
   }
@@ -488,54 +548,15 @@ export class PerformanceMonitor {
         throw new PrerequisiteError('Tracing not in progress. Call startTracing() first.');
       }
 
-      const cdp = await this.ensureCDPSession();
-
-      const traceChunks: string[] = [];
-
-      // Bind listener BEFORE ending trace to avoid race condition
-      const completePromise = new Promise<CDPTracingCompletePayload>((resolve) => {
-        const handler = (params: unknown) => {
-          cdp.off('Tracing.tracingComplete', handler);
-          resolve(isCDPTracingCompletePayload(params) ? params : {});
-        };
-        cdp.on('Tracing.tracingComplete', handler);
-      });
-
-      // End tracing
-      await cdp.send('Tracing.end');
-
-      // Wait for tracingComplete event with stream handle
-      const completeEvent = await completePromise;
-
-      // Read the stream if available
-      let traceData = '';
-      if (completeEvent.stream) {
-        let eof = false;
-        while (!eof) {
-          const ioReadPayload = (await cdp.send('IO.read', {
-            handle: completeEvent.stream,
-          })) as unknown;
-          if (!isCDPIOReadPayload(ioReadPayload)) {
-            throw new Error('Unexpected IO.read payload shape');
-          }
-          traceData += ioReadPayload.data || '';
-          eof = ioReadPayload.eof;
-        }
-        await cdp.send('IO.close', { handle: completeEvent.stream }).catch(() => {});
-      } else {
-        traceData = traceChunks.join('');
-      }
+      const page = this.tracingPage ?? (await this.collector.getActivePage());
+      const traceBuffer = await page.tracing.stop();
+      const traceData = traceBuffer ? Buffer.from(traceBuffer).toString('utf-8') : '';
 
       this.tracingEnabled = false;
+      this.tracingPage = null;
 
-      // Parse to count events
-      let eventCount = 0;
-      try {
-        const parsed = JSON.parse(traceData);
-        eventCount = Array.isArray(parsed) ? parsed.length : (parsed.traceEvents?.length ?? 0);
-      } catch {
-        eventCount = (traceData.match(/"ph":/g) || []).length;
-      }
+      // Counting markers is much cheaper than materializing a large trace JSON object.
+      const eventCount = countTraceEvents(traceData);
 
       // Save to artifact file
       let savedPath: string | undefined;
@@ -552,7 +573,11 @@ export class PerformanceMonitor {
         savedPath = displayPath;
       }
 
-      logger.success('Performance trace saved', { eventCount, sizeBytes: traceData.length, path: savedPath });
+      logger.success('Performance trace saved', {
+        eventCount,
+        sizeBytes: traceData.length,
+        path: savedPath,
+      });
 
       return {
         artifactPath: savedPath,
@@ -564,9 +589,7 @@ export class PerformanceMonitor {
 
   // ── Heap Sampling Profiler ──────────────────────────────────
 
-  async startHeapSampling(options?: {
-    samplingInterval?: number;
-  }): Promise<void> {
+  async startHeapSampling(options?: { samplingInterval?: number }): Promise<void> {
     return cdpLimit(async () => {
       if (this.heapSamplingEnabled) {
         throw new Error('Heap sampling already in progress. Call stopHeapSampling() first.');
@@ -584,17 +607,16 @@ export class PerformanceMonitor {
     });
   }
 
-  async stopHeapSampling(options?: {
-    artifactPath?: string;
-    topN?: number;
-  }): Promise<{
+  async stopHeapSampling(options?: { artifactPath?: string; topN?: number }): Promise<{
     artifactPath?: string;
     sampleCount: number;
     topAllocations: Array<{ functionName: string; url: string; selfSize: number }>;
   }> {
     return cdpLimit(async () => {
       if (!this.heapSamplingEnabled) {
-        throw new PrerequisiteError('Heap sampling not in progress. Call startHeapSampling() first.');
+        throw new PrerequisiteError(
+          'Heap sampling not in progress. Call startHeapSampling() first.',
+        );
       }
 
       const cdp = await this.ensureCDPSession();
@@ -608,34 +630,13 @@ export class PerformanceMonitor {
 
       this.heapSamplingEnabled = false;
 
-      // Flatten the tree to find top allocations
       const topN = options?.topN ?? 20;
-      const allNodes: Array<{ functionName: string; url: string; selfSize: number }> = [];
+      await yieldToEventLoop();
+      const { sampleCount, topAllocations } = collectTopHeapAllocations(profile.head, topN);
 
-      function walkNodes(node: unknown): void {
-        if (!isCDPHeapSamplingNode(node)) {
-          return;
-        }
-        if (node.callFrame) {
-          allNodes.push({
-            functionName: node.callFrame.functionName || '(anonymous)',
-            url: node.callFrame.url || '',
-            selfSize: node.selfSize || 0,
-          });
-        }
-        if (node.children) {
-          for (const child of node.children) {
-            walkNodes(child);
-          }
-        }
-      }
-
-      walkNodes(profile.head);
-      allNodes.sort((a, b) => b.selfSize - a.selfSize);
-      const topAllocations = allNodes.slice(0, topN);
-
-      // Save full profile
-      const profileJson = JSON.stringify(profile, null, 2);
+      // Save full profile in compact JSON to reduce serialization overhead.
+      await yieldToEventLoop();
+      const profileJson = JSON.stringify(profile);
       let savedPath: string | undefined;
       if (options?.artifactPath) {
         await writeFile(options.artifactPath, profileJson, 'utf-8');
@@ -650,11 +651,11 @@ export class PerformanceMonitor {
         savedPath = displayPath;
       }
 
-      logger.success('Heap sampling profile saved', { sampleCount: allNodes.length, path: savedPath });
+      logger.success('Heap sampling profile saved', { sampleCount, path: savedPath });
 
       return {
         artifactPath: savedPath,
-        sampleCount: allNodes.length,
+        sampleCount,
         topAllocations,
       };
     });

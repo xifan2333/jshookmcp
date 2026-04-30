@@ -6,7 +6,11 @@ import type {
   GetScopeVariablesResult,
 } from '@internal-types/index';
 import type { ObjectPropertyInfo } from '@modules/debugger/DebuggerManager.impl.core.class';
-import type { CallFrame, PausedState, Scope } from '@modules/debugger/DebuggerManager.impl.core.class';
+import type {
+  CallFrame,
+  PausedState,
+  Scope,
+} from '@modules/debugger/DebuggerManager.impl.core.class';
 import type { CDPSession } from 'rebrowser-puppeteer-core';
 
 interface RuntimeRemoteObjectLike {
@@ -51,7 +55,7 @@ function toErrorMessage(error: unknown): string {
 
 export async function getScopeVariablesCore(
   ctx: unknown,
-  options: GetScopeVariablesOptions = {}
+  options: GetScopeVariablesOptions = {},
 ): Promise<GetScopeVariablesResult> {
   const coreCtx = asScopeCoreContext(ctx);
 
@@ -63,12 +67,7 @@ export async function getScopeVariablesCore(
     throw new PrerequisiteError('Not in paused state. Use pause() or set a breakpoint first.');
   }
 
-  const {
-    callFrameId,
-    includeObjectProperties = false,
-    maxDepth = 1,
-    skipErrors = true,
-  } = options;
+  const { callFrameId, includeObjectProperties = false, maxDepth = 1, skipErrors = true } = options;
 
   try {
     const targetFrame = callFrameId
@@ -114,7 +113,7 @@ export async function getScopeVariablesCore(
                 const nestedProps = await getObjectPropertiesCore(
                   coreCtx,
                   prop.value.objectId,
-                  maxDepth - 1
+                  maxDepth - 1,
                 );
                 for (const nested of nestedProps) {
                   variables.push({
@@ -169,7 +168,7 @@ export async function getScopeVariablesCore(
         callFrameId: targetFrame.callFrameId,
         functionName: targetFrame.functionName,
         errors: errors.length,
-      }
+      },
     );
 
     return result;
@@ -181,7 +180,7 @@ export async function getScopeVariablesCore(
 
 export async function getObjectPropertiesByIdCore(
   ctx: unknown,
-  objectId: string
+  objectId: string,
 ): Promise<ObjectPropertyInfo[]> {
   const coreCtx = asScopeCoreContext(ctx);
 
@@ -225,7 +224,8 @@ export async function getObjectPropertiesByIdCore(
       message.includes('Invalid remote object id')
     ) {
       throw new Error(
-        'Object handle is expired or invalid. Pause execution again and reacquire objectId from get_scope_variables_enhanced.'
+        'Object handle is expired or invalid. Pause execution again and reacquire objectId from get_scope_variables_enhanced.',
+        { cause: error },
       );
     }
     throw error;
@@ -235,7 +235,7 @@ export async function getObjectPropertiesByIdCore(
 export async function getObjectPropertiesCore(
   ctx: unknown,
   objectId: string,
-  maxDepth: number
+  maxDepth: number,
 ): Promise<ScopeVariable[]> {
   const coreCtx = asScopeCoreContext(ctx);
 

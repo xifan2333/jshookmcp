@@ -1,115 +1,50 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { tool } from '@server/registry/tool-builder';
 
 export const streamingTools: Tool[] = [
-  {
-    name: 'ws_monitor_enable',
-    description:
-      'Enable WebSocket frame capture via CDP Network events (webSocketFrameSent / webSocketFrameReceived).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        urlFilter: {
-          type: 'string',
-          description: 'Optional regex filter for WebSocket URL (only matching connections are tracked).',
-        },
-        maxFrames: {
-          type: 'number',
-          description: 'Maximum frames to keep in memory (default: 1000).',
-          default: 1000,
-        },
-      },
-    },
-  },
-  {
-    name: 'ws_monitor_disable',
-    description: 'Disable WebSocket monitoring and return capture summary.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'ws_get_frames',
-    description:
-      'Get captured WebSocket frames with pagination and optional payload regex filter.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        direction: {
-          type: 'string',
-          enum: ['sent', 'received', 'all'],
-          description: 'Frame direction filter (default: all).',
-          default: 'all',
-        },
-        limit: {
-          type: 'number',
-          description: 'Maximum frames to return (default: 100, max: 5000).',
-          default: 100,
-        },
-        offset: {
-          type: 'number',
-          description: 'Pagination offset (default: 0).',
-          default: 0,
-        },
-        payloadFilter: {
-          type: 'string',
-          description: 'Optional regex filter applied to frame payload sample.',
-        },
-      },
-    },
-  },
-  {
-    name: 'ws_get_connections',
-    description: 'Get tracked WebSocket connections and frame counts.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'sse_monitor_enable',
-    description:
-      'Enable SSE monitoring by injecting an EventSource constructor interceptor in page context.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        urlFilter: {
-          type: 'string',
-          description: 'Optional regex filter for EventSource URL.',
-        },
-        maxEvents: {
-          type: 'number',
-          description: 'Maximum SSE events to keep in memory (default: 2000).',
-          default: 2000,
-        },
-      },
-    },
-  },
-  {
-    name: 'sse_get_events',
-    description: 'Get captured SSE events with filters and pagination.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        sourceUrl: {
-          type: 'string',
-          description: 'Filter by EventSource URL (exact match).',
-        },
-        eventType: {
-          type: 'string',
-          description: 'Filter by SSE event type (e.g. "message", custom event name).',
-        },
-        limit: {
-          type: 'number',
-          description: 'Maximum events to return (default: 100, max: 5000).',
-          default: 100,
-        },
-        offset: {
-          type: 'number',
-          description: 'Pagination offset (default: 0).',
-          default: 0,
-        },
-      },
-    },
-  },
+  tool('ws_monitor', (t) =>
+    t
+      .desc('Enable or disable WebSocket frame capture via CDP Network events.')
+      .enum('action', ['enable', 'disable'], 'Monitor action')
+      .string('urlFilter', 'Regex filter for WebSocket URL (action=enable)')
+      .number('maxFrames', 'Maximum frames in memory (action=enable, default: 1000)', {
+        default: 1000,
+        minimum: 1,
+        maximum: 100000,
+      })
+      .required('action')
+      .destructive(),
+  ),
+  tool('ws_get_frames', (t) =>
+    t
+      .desc('Get captured WebSocket frames with pagination and payload filter')
+      .enum('direction', ['sent', 'received', 'all'], 'Frame direction filter', { default: 'all' })
+      .number('limit', 'Maximum frames to return', { default: 100, minimum: 1, maximum: 10000 })
+      .number('offset', 'Pagination offset', { default: 0, minimum: 0 })
+      .string('payloadFilter', 'Regex filter on frame payload')
+      .readOnly(),
+  ),
+  tool('ws_get_connections', (t) =>
+    t.desc('Get tracked WebSocket connections and frame counts').readOnly(),
+  ),
+  tool('sse_monitor_enable', (t) =>
+    t
+      .desc('Enable SSE monitoring by injecting EventSource interceptor')
+      .string('urlFilter', 'Regex filter for EventSource URL')
+      .number('maxEvents', 'Maximum SSE events in memory', {
+        default: 2000,
+        minimum: 1,
+        maximum: 100000,
+      })
+      .boolean('persistent', 'Survive page navigations via evaluateOnNewDocument'),
+  ),
+  tool('sse_get_events', (t) =>
+    t
+      .desc('Get captured SSE events with filters and pagination')
+      .string('sourceUrl', 'Filter by EventSource URL')
+      .string('eventType', 'Filter by SSE event type')
+      .number('limit', 'Maximum events', { default: 100, minimum: 1, maximum: 10000 })
+      .number('offset', 'Pagination offset', { default: 0, minimum: 0 })
+      .readOnly(),
+  ),
 ];

@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 export interface CliFastPathResult {
   handled: boolean;
@@ -8,12 +9,26 @@ export interface CliFastPathResult {
 
 function getPackageVersion(moduleUrl: string): string {
   try {
-    const packageJsonUrl = new URL('../package.json', moduleUrl);
-    const packageJson = JSON.parse(readFileSync(packageJsonUrl, 'utf8')) as { version?: string };
-    return packageJson.version ?? '0.0.0';
+    // Walk up from the module file to find the nearest package.json with a version.
+    // Handles both source layout (src/utils/cliFastPath.ts) and
+    // dist layout (dist/src/utils/cliFastPath.js).
+    let dirUrl = new URL('.', moduleUrl);
+    for (let i = 0; i < 5; i++) {
+      try {
+        const candidate = fileURLToPath(new URL('package.json', dirUrl));
+        const pkg = JSON.parse(readFileSync(candidate, 'utf8')) as { version?: string };
+        if (pkg.version) return pkg.version;
+      } catch {
+        // Not found at this level — keep walking up
+      }
+      const parentUrl = new URL('../', dirUrl);
+      if (parentUrl.href === dirUrl.href) break; // filesystem root
+      dirUrl = parentUrl;
+    }
   } catch {
-    return process.env.npm_package_version ?? '0.0.0';
+    // URL resolution failed — fall through
   }
+  return process.env.npm_package_version ?? '0.0.0';
 }
 
 function buildHelpText(version: string): string {
@@ -28,18 +43,23 @@ function buildHelpText(version: string): string {
     '  Starts the MCP server by default.',
     '',
     'Common environment variables:',
-    '  OPENAI_API_KEY',
-    '  DEFAULT_LLM_PROVIDER=openai|anthropic',
     '  MCP_TRANSPORT=stdio|http',
-    '  MCP_TOOL_PROFILE=search|minimal|workflow|full',
+    '  MCP_TOOL_PROFILE=search|workflow|full',
     '',
   ].join('\n');
 }
 
 export function resolveCliFastPath(args: string[], moduleUrl: string): CliFastPathResult {
   const normalizedArgs = args.map((arg) => arg.trim()).filter(Boolean);
-  const showHelp = normalizedArgs.includes('--help') || normalizedArgs.includes('-h') || normalizedArgs[0] === 'help';
-  const showVersion = normalizedArgs.includes('--version') || normalizedArgs.includes('-v') || normalizedArgs.includes('-V') || normalizedArgs[0] === 'version';
+  const showHelp =
+    normalizedArgs.includes('--help') ||
+    normalizedArgs.includes('-h') ||
+    normalizedArgs[0] === 'help';
+  const showVersion =
+    normalizedArgs.includes('--version') ||
+    normalizedArgs.includes('-v') ||
+    normalizedArgs.includes('-V') ||
+    normalizedArgs[0] === 'version';
 
   if (showHelp) {
     const version = getPackageVersion(moduleUrl);

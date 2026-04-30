@@ -1,38 +1,39 @@
 {
   "compilerOptions": {
     /* Language and Environment */
-    "target": "ES2022",
-    "lib": ["ES2022", "DOM"],
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM"],
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "baseUrl": ".",
     "paths": {
-      "@src/*": ["src/*"],
-      "@extension-sdk/*": ["packages/extension-sdk/src/*"],
-      "@errors/*": ["src/errors/*"],
-      "@modules/*": ["src/modules/*"],
-      "@native/*": ["src/native/*"],
-      "@server/*": ["src/server/*"],
-      "@services/*": ["src/services/*"],
-      "@tests/*": ["tests/*"],
-      "@internal-types/*": ["src/types/*"],
-      "@utils/*": ["src/utils/*"]
+      "@src/*": ["./src/*"],
+      "@extension-sdk/*": ["./packages/extension-sdk/src/*"],
+      "@jshookmcp/extension-sdk/*": ["./packages/extension-sdk/src/*"],
+      "@errors/*": ["./src/errors/*"],
+      "@modules/*": ["./src/modules/*"],
+      "@native/*": ["./src/native/*"],
+      "@server/*": ["./src/server/*"],
+      "@services/*": ["./src/services/*"],
+      "@tests/*": ["./tests/*"],
+      "@internal-types/*": ["./src/types/*"],
+      "@utils/*": ["./src/utils/*"]
     },
-    
+
     /* Emit */
     "outDir": "./dist",
-    "rootDir": "./src",
-    "sourceMap": true,
+
+    "sourceMap": false,
     "declaration": true,
-    "declarationMap": true,
+    "declarationMap": false,
     "removeComments": true,
-    
+
     /* Interop Constraints */
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
     "forceConsistentCasingInFileNames": true,
     "isolatedModules": true,
-    
+    "verbatimModuleSyntax": true,
+
     /* Type Checking */
     "strict": true,
     "noUnusedLocals": true,
@@ -41,19 +42,11 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
-    
+
     /* Advanced */
     "resolveJsonModule": true,
     "allowJs": false
   },
-  "include": [
-    "src/**/*"
-  ],
-  "exclude": [
-    "node_modules",
-    "dist",
-    "tests",
-    "**/*.test.ts"
-  ]
+  "include": ["src/**/*", "tests/**/*"],
+  "exclude": ["node_modules", "dist"]
 }
-

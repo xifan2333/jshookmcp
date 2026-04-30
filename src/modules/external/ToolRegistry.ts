@@ -10,7 +10,7 @@ import type { ExternalToolName, ExternalToolSpec } from '@modules/external/types
 import { probeCommand, type ProbeResult } from '@modules/external/ToolProbe';
 import { logger } from '@utils/logger';
 
-const DEFAULT_SPECS: ExternalToolSpec[] = [
+const DEFAULT_SPECS = [
   // wabt toolchain
   {
     name: 'wabt.wasm2wat',
@@ -29,6 +29,13 @@ const DEFAULT_SPECS: ExternalToolSpec[] = [
   {
     name: 'wabt.wasm-decompile',
     command: 'wasm-decompile',
+    versionArgs: ['--version'],
+    required: false,
+    envAllowlist: [],
+  },
+  {
+    name: 'wabt.wasm2c',
+    command: 'wasm2c',
     versionArgs: ['--version'],
     required: false,
     envAllowlist: [],
@@ -76,7 +83,55 @@ const DEFAULT_SPECS: ExternalToolSpec[] = [
     required: false,
     envAllowlist: [],
   },
-];
+
+  // JS analysis tools
+  {
+    name: 'analysis.ast-grep',
+    command: 'ast-grep',
+    versionArgs: ['--version'],
+    required: false,
+    envAllowlist: [],
+  },
+  {
+    name: 'analysis.wakaru',
+    command: 'wakaru',
+    versionArgs: ['--version'],
+    required: false,
+    envAllowlist: [],
+  },
+  {
+    name: 'analysis.restringer',
+    command: 'restringer',
+    versionArgs: ['--version'],
+    required: false,
+    envAllowlist: [],
+  },
+
+  // SMT solver
+  {
+    name: 'analysis.z3',
+    command: 'z3',
+    versionArgs: ['--version'],
+    required: false,
+    envAllowlist: [],
+  },
+
+  // Linux syscall tracing
+  {
+    name: 'syscall.strace',
+    command: 'strace',
+    versionArgs: ['--version'],
+    required: false,
+    envAllowlist: [],
+  },
+  {
+    name: 'syscall.bpftrace',
+    command: 'bpftrace',
+    versionArgs: ['--version'],
+    required: false,
+    envAllowlist: [],
+  },
+] satisfies ExternalToolSpec[];
 
 export class ToolRegistry {
   private specs = new Map<ExternalToolName, ExternalToolSpec>();
@@ -137,7 +192,7 @@ export class ToolRegistry {
         probeCommand(spec.command, spec.versionArgs).then((result) => {
           results[name] = result;
           this.probeCache.set(name, result);
-        })
+        }),
       );
     }
 

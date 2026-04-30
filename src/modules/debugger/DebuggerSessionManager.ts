@@ -2,6 +2,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { logger } from '@utils/logger';
+import { getDebuggerSessionsDir } from '@utils/outputPaths';
 import type { DebuggerSession } from '@internal-types/index';
 import type { DebuggerManager } from '@modules/debugger/DebuggerManager';
 
@@ -16,7 +17,25 @@ type SavedDebuggerSessionSummary = {
  * Delegates all actual debugging operations back to DebuggerManager.
  */
 export class DebuggerSessionManager {
+  private readonly SESSION_IMPORT_BATCH_SIZE = 8;
+  private readonly SESSION_FILE_READ_BATCH_SIZE = 8;
+
   constructor(private debuggerManager: DebuggerManager) {}
+
+  private async processInBatches<T>(
+    items: readonly T[],
+    batchSize: number,
+    worker: (item: T) => Promise<void>,
+  ): Promise<void> {
+    for (let i = 0; i < items.length; i += batchSize) {
+      const batch = items.slice(i, i + batchSize);
+      await Promise.all(batch.map((item) => worker(item)));
+    }
+  }
+
+  private async readSessionFile(filePath: string): Promise<string> {
+    return fs.readFile(filePath, 'utf-8');
+  }
 
   /** Ensure filePath is within cwd or system temp dir to prevent arbitrary file access. */
   private async validateFilePath(filePath: string): Promise<string> {
@@ -71,7 +90,7 @@ export class DebuggerSessionManager {
     const session = this.exportSession(metadata);
 
     if (!filePath) {
-      const sessionsDir = path.join(process.cwd(), 'debugger-sessions');
+      const sessionsDir = getDebuggerSessionsDir();
       await fs.mkdir(sessionsDir, { recursive: true });
       filePath = path.join(sessionsDir, `session-${Date.now()}.json`);
     } else {
@@ -91,7 +110,7 @@ export class DebuggerSessionManager {
 
   async loadSessionFromFile(filePath: string): Promise<void> {
     const resolvedPath = await this.validateFilePath(filePath);
-    const content = await fs.readFile(resolvedPath, 'utf-8');
+    const content = await this.readSessionFile(resolvedPath);
     const session: DebuggerSession = JSON.parse(content);
 
     await this.importSession(session);
@@ -104,7 +123,7 @@ export class DebuggerSessionManager {
   async importSession(sessionData: DebuggerSession | string): Promise<void> {
     if (!this.debuggerManager.isEnabled()) {
       throw new Error(
-        'Debugger must be enabled before importing session. Call init() or enable() first.'
+        'Debugger must be enabled before importing session. Call init() or enable() first.',
       );
     }
 
@@ -126,7 +145,7 @@ export class DebuggerSessionManager {
     let successCount = 0;
     let failCount = 0;
 
-    for (const bp of session.breakpoints) {
+    await this.processInBatches(session.breakpoints, this.SESSION_IMPORT_BATCH_SIZE, async (bp) => {
       try {
         if (bp.location.url) {
           await this.debuggerManager.setBreakpointByUrl({
@@ -152,7 +171,7 @@ export class DebuggerSessionManager {
         logger.error('Failed to restore breakpoint:', error, bp);
         failCount++;
       }
-    }
+    });
 
     if (session.pauseOnExceptions) {
       await this.debuggerManager.setPauseOnExceptions(session.pauseOnExceptions);
@@ -167,7 +186,7 @@ export class DebuggerSessionManager {
   }
 
   async listSavedSessions(): Promise<SavedDebuggerSessionSummary[]> {
-    const sessionsDir = path.join(process.cwd(), 'debugger-sessions');
+    const sessionsDir = getDebuggerSessionsDir();
 
     try {
       await fs.access(sessionsDir);
@@ -178,22 +197,21 @@ export class DebuggerSessionManager {
     const files = await fs.readdir(sessionsDir);
     const sessions: SavedDebuggerSessionSummary[] = [];
 
-    for (const file of files) {
-      if (file.endsWith('.json')) {
-        const filePath = path.join(sessionsDir, file);
-        try {
-          const content = await fs.readFile(filePath, 'utf-8');
-          const session: DebuggerSession = JSON.parse(content);
-          sessions.push({
-            path: filePath,
-            timestamp: session.timestamp,
-            metadata: session.metadata,
-          });
-        } catch (error) {
-          logger.warn(`Failed to read session file ${file}:`, error);
-        }
+    const sessionFiles = files.filter((file) => file.endsWith('.json'));
+    await this.processInBatches(sessionFiles, this.SESSION_FILE_READ_BATCH_SIZE, async (file) => {
+      const filePath = path.join(sessionsDir, file);
+      try {
+        const content = await this.readSessionFile(filePath);
+        const session: DebuggerSession = JSON.parse(content);
+        sessions.push({
+          path: filePath,
+          timestamp: session.timestamp,
+          metadata: session.metadata,
+        });
+      } catch (error) {
+        logger.warn(`Failed to read session file ${file}:`, error);
       }
-    }
+    });
 
     sessions.sort((a, b) => b.timestamp - a.timestamp);
 

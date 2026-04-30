@@ -56,9 +56,10 @@ vi.mock('@src/utils/logger', () => ({
 }));
 
 import { ProcessManager } from '@modules/process/ProcessManager';
+import { mockAs } from '../../test-utils';
 
 function createSpawnChild(pid = 9999) {
-  const child = new EventEmitter() as any;
+  const child = mockAs<any>(new EventEmitter());
   child.pid = pid;
   child.unref = vi.fn();
   return child;
@@ -77,9 +78,11 @@ describe('ProcessManager', () => {
       stderr: '',
     });
     const manager = new ProcessManager();
-    const results = await manager.findProcesses('browse\"r-bin`$()');
+    const results = await manager.findProcesses('browse"r-bin`$()');
 
-    expect(results).toEqual([{ pid: 101, name: 'browser-bin', executablePath: 'C:/Browser/browser-bin.exe' }]);
+    expect(results).toEqual([
+      { pid: 101, name: 'browser-bin', executablePath: 'C:/Browser/browser-bin.exe' },
+    ]);
     const cmd = state.execAsync.mock.calls[0]?.[0] as string;
     expect(cmd).toContain('*browser-bin*');
     expect(cmd).not.toContain('`');

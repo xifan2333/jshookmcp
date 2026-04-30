@@ -2,13 +2,16 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { logger } from '@utils/logger';
+import { getCodeCacheDir } from '@utils/outputPaths';
 import type { CodeFile, CollectCodeResult } from '@internal-types/index';
 
 export interface CacheEntry {
   url: string;
   files: CodeFile[];
+  dependencies?: CollectCodeResult['dependencies'];
   totalSize: number;
   collectTime: number;
+  summaries?: CollectCodeResult['summaries'];
   timestamp: number;
   hash: string;
 }
@@ -23,14 +26,14 @@ export class CodeCache {
   private cacheDir: string;
   private maxAge: number;
   private maxSize: number;
-  private memoryCache: Map<string, CacheEntry> = new Map();
+  protected memoryCache: Map<string, CacheEntry> = new Map();
 
   private readonly MAX_MEMORY_CACHE_SIZE = 100;
   private writesSinceCleanup = 0;
   private static readonly CLEANUP_INTERVAL = 20;
 
   constructor(options: CacheOptions = {}) {
-    this.cacheDir = options.cacheDir || path.join(process.cwd(), '.cache', 'code');
+    this.cacheDir = options.cacheDir || getCodeCacheDir();
     this.maxAge = options.maxAge || 24 * 60 * 60 * 1000;
     this.maxSize = options.maxSize || 100 * 1024 * 1024;
   }
@@ -44,13 +47,19 @@ export class CodeCache {
     }
   }
 
-  private generateKey(url: string, options?: Record<string, unknown>): string {
+  protected generateKey(url: string, options?: Record<string, unknown>): string {
     const data = JSON.stringify({ url, options });
     return crypto.createHash('md5').update(data).digest('hex');
   }
 
   private getCachePath(key: string): string {
     return path.join(this.cacheDir, `${key}.json`);
+  }
+
+  private getDependenciesOrEmpty(
+    dependencies?: CollectCodeResult['dependencies'],
+  ): CollectCodeResult['dependencies'] {
+    return dependencies ?? { nodes: [], edges: [] };
   }
 
   private isExpired(entry: CacheEntry): boolean {
@@ -66,9 +75,10 @@ export class CodeCache {
         logger.debug(`Cache hit (memory): ${url}`);
         return {
           files: entry.files,
-          dependencies: { nodes: [], edges: [] },
+          dependencies: this.getDependenciesOrEmpty(entry.dependencies),
           totalSize: entry.totalSize,
           collectTime: entry.collectTime,
+          summaries: entry.summaries,
         };
       } else {
         this.memoryCache.delete(key);
@@ -91,12 +101,15 @@ export class CodeCache {
       logger.debug(`Cache hit (disk): ${url}`);
       return {
         files: entry.files,
-        dependencies: { nodes: [], edges: [] },
+        dependencies: this.getDependenciesOrEmpty(entry.dependencies),
         totalSize: entry.totalSize,
         collectTime: entry.collectTime,
+        summaries: entry.summaries,
       };
     } catch (err) {
-      logger.warn(`Cache read failed for ${url}: ${err instanceof Error ? err.message : String(err)}`);
+      logger.warn(
+        `Cache read failed for ${url}: ${err instanceof Error ? err.message : String(err)}`,
+      );
       return null;
     }
   }
@@ -104,7 +117,7 @@ export class CodeCache {
   async set(
     url: string,
     result: CollectCodeResult,
-    options?: Record<string, unknown>
+    options?: Record<string, unknown>,
   ): Promise<void> {
     const key = this.generateKey(url, options);
     const hash = crypto.createHash('md5').update(JSON.stringify(result.files)).digest('hex');
@@ -112,8 +125,10 @@ export class CodeCache {
     const entry: CacheEntry = {
       url,
       files: result.files,
+      dependencies: result.dependencies,
       totalSize: result.totalSize,
       collectTime: result.collectTime,
+      summaries: result.summaries,
       timestamp: Date.now(),
       hash,
     };

@@ -24,6 +24,19 @@ describe('ToolRegistry', () => {
     vi.restoreAllMocks();
   });
 
+  it('registers additional specs on construction', () => {
+    const registry = new ToolRegistry([
+      {
+        name: 'custom.tool' as any,
+        command: 'custom',
+        required: false,
+        versionArgs: [],
+        envAllowlist: [],
+      },
+    ]);
+    expect(registry.isRegistered('custom.tool')).toBe(true);
+  });
+
   it('contains default registered tools', () => {
     const registry = new ToolRegistry();
     const tools = registry.getRegisteredTools();
@@ -72,9 +85,7 @@ describe('ToolRegistry', () => {
     await registry.probeAll();
     const forced = await registry.probeAll(true);
 
-    expect(probeState.probeCommand).toHaveBeenCalledTimes(
-      registry.getRegisteredTools().length * 2
-    );
+    expect(probeState.probeCommand).toHaveBeenCalledTimes(registry.getRegisteredTools().length * 2);
     expect(forced['wabt.wasm2wat'].path).toBe('/bin/new');
   });
 

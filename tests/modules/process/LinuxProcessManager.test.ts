@@ -8,10 +8,14 @@ const state = vi.hoisted(() => {
   return { execAsync, promisify, spawn };
 });
 
-vi.mock('child_process', () => ({
-  exec: vi.fn(),
-  spawn: state.spawn,
-}));
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return {
+    ...actual,
+    exec: vi.fn(),
+    spawn: state.spawn,
+  };
+});
 
 vi.mock('util', () => ({
   promisify: state.promisify,
@@ -46,12 +50,11 @@ describe('LinuxProcessManager', () => {
     setupExecByCommand({
       'echo $XDG_SESSION_TYPE': { stdout: 'x11\n' },
       'ps aux': {
-        stdout:
-          'user 123 1.0 2.0 0 0 ? S 00:00 00:00 /usr/bin/browser-bin --flag\n',
+        stdout: 'user 123 1.0 2.0 0 0 ? S 00:00 00:00 /usr/bin/browser-bin --flag\n',
       },
     });
     const manager = new LinuxProcessManager();
-    const list = await manager.findProcesses('browse\"r-bin`');
+    const list = await manager.findProcesses('browse"r-bin`');
 
     expect(list).toHaveLength(1);
     expect(list[0]?.pid).toBe(123);
@@ -120,10 +123,14 @@ describe('LinuxProcessManager', () => {
     await vi.runAllTimersAsync();
     const result = await pending;
 
-    expect(state.spawn).toHaveBeenCalledWith('/usr/bin/browser-bin', ['--remote-debugging-port=9222', '--foo'], {
-      detached: true,
-      stdio: 'ignore',
-    });
+    expect(state.spawn).toHaveBeenCalledWith(
+      '/usr/bin/browser-bin',
+      ['--remote-debugging-port=9222', '--foo'],
+      {
+        detached: true,
+        stdio: 'ignore',
+      },
+    );
     expect(result?.pid).toBe(444);
     vi.useRealTimers();
   });
@@ -136,5 +143,24 @@ describe('LinuxProcessManager', () => {
     const ok = await manager.killProcess(-1);
 
     expect(ok).toBe(false);
+  });
+
+  it('launchWithDebug returns null when spawn returns undefined PID', async () => {
+    vi.useFakeTimers();
+    setupExecByCommand({
+      'echo $XDG_SESSION_TYPE': { stdout: 'x11\n' },
+    });
+    const child = new EventEmitter() as any;
+    child.pid = undefined;
+    child.unref = vi.fn();
+    state.spawn.mockReturnValue(child);
+    const manager = new LinuxProcessManager();
+
+    const pending = manager.launchWithDebug('/usr/bin/browser-bin', 9222);
+    await vi.runAllTimersAsync();
+    const result = await pending;
+
+    expect(result).toBeNull();
+    vi.useRealTimers();
   });
 });

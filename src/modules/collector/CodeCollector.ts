@@ -1,16 +1,47 @@
 import { existsSync } from 'fs';
-import puppeteer from 'rebrowser-puppeteer-core';
-import type { Browser, Page, CDPSession } from 'rebrowser-puppeteer-core';
-import type { CollectCodeOptions, CollectCodeResult, CodeFile, PuppeteerConfig } from '@internal-types/index';
+import { launch } from 'rebrowser-puppeteer-core';
+import type { Browser, Page, CDPSession, Target } from 'rebrowser-puppeteer-core';
+import type {
+  CollectCodeOptions,
+  CollectCodeResult,
+  CodeFile,
+  PuppeteerConfig,
+} from '@internal-types/index';
 import { logger } from '@utils/logger';
 import { PrerequisiteError } from '@errors/PrerequisiteError';
 import { CodeCache } from '@modules/collector/CodeCache';
 import { SmartCodeCollector } from '@modules/collector/SmartCodeCollector';
 import { CodeCompressor } from '@modules/collector/CodeCompressor';
-import { calculatePriorityScore } from '@modules/collector/PageScriptCollectors';
+import { BrowserTargetSessionManager } from '@modules/browser/BrowserTargetSessionManager';
+import type { BrowserTargetInfo } from '@modules/browser/BrowserTargetSessionManager';
+import type { CDPSessionLike } from '@modules/browser/CDPSessionLike';
 import { findBrowserExecutable } from '@utils/browserExecutable';
 import { collectInnerImpl } from '@modules/collector/CodeCollectorCollectInternal';
-import { shouldCollectUrlImpl, navigateWithRetryImpl, getPerformanceMetricsImpl, collectPageMetadataImpl } from '@modules/collector/CodeCollectorUtilsInternal';
+import {
+  shouldCollectUrlImpl,
+  navigateWithRetryImpl,
+  getPerformanceMetricsImpl,
+  collectPageMetadataImpl,
+} from '@modules/collector/CodeCollectorUtilsInternal';
+import {
+  resolveConnectOptionsImpl,
+  connectWithTimeoutImpl,
+} from '@modules/collector/CodeCollectorConnectionInternal';
+import {
+  getCollectedFilesSummaryImpl,
+  getFileByUrlImpl,
+  getFilesByPatternImpl,
+  getTopPriorityFilesImpl,
+} from '@modules/collector/CodeCollectorFileQueryInternal';
+import {
+  resolveChromeLaunchOptions,
+  sameChromeLaunchOptions,
+} from '@modules/collector/CodeCollectorLaunchOptions';
+import type {
+  ChromeLaunchOverrides,
+  CodeCollectorLaunchResult,
+  ResolvedChromeLaunchOptions,
+} from '@modules/collector/CodeCollectorLaunchOptions';
 
 interface ChromeLike {
   runtime: Record<string, unknown>;
@@ -23,35 +54,60 @@ interface WindowWithChrome extends Window {
   chrome?: ChromeLike;
 }
 
+export interface ChromeConnectOptions {
+  browserURL?: string;
+  wsEndpoint?: string;
+  autoConnect?: boolean;
+  channel?: 'stable' | 'beta' | 'dev' | 'canary';
+  userDataDir?: string;
+}
+
+export interface ResolvedPageDescriptor {
+  index: number;
+  url: string;
+  title: string;
+  page: Page;
+}
+
 export class CodeCollector {
-  private config: PuppeteerConfig;
+  protected config: PuppeteerConfig;
   private browser: Browser | null = null;
-  private collectedUrls: Set<string> = new Set();
+  protected collectedUrls: Set<string> = new Set();
   private initPromise: Promise<void> | null = null;
   private collectLock: Promise<CollectCodeResult> | null = null;
-  private readonly MAX_COLLECTED_URLS: number;
-  private readonly MAX_FILES_PER_COLLECT: number;
-  private readonly MAX_RESPONSE_SIZE: number;
-  private readonly MAX_SINGLE_FILE_SIZE: number;
-  private readonly viewport: { width: number; height: number };
-  private readonly userAgent: string;
-  private collectedFilesCache: Map<string, CodeFile> = new Map();
+  private connectAttemptRef = { current: 0 };
+  protected readonly MAX_COLLECTED_URLS: number;
+  protected readonly MAX_FILES_PER_COLLECT: number;
+  protected readonly MAX_RESPONSE_SIZE: number;
+  protected readonly MAX_SINGLE_FILE_SIZE: number;
+  private readonly CONNECT_TIMEOUT_MS: number;
+  protected readonly viewport: { width: number; height: number };
+  protected readonly userAgent: string;
+  protected collectedFilesCache: Map<string, CodeFile> = new Map();
   private cache: CodeCache;
   public cacheEnabled: boolean = true;
   public smartCollector: SmartCodeCollector;
   private compressor: CodeCompressor;
   private cdpSession: CDPSession | null = null;
+  private browserTargetSessionManager: BrowserTargetSessionManager | null = null;
   public cdpListeners: {
     responseReceived?: (params: unknown) => void;
   } = {};
   private activePageIndex: number | null = null;
   private currentHeadless: boolean | null = null;
+  private currentLaunchOptions: ResolvedChromeLaunchOptions | null = null;
+  private explicitlyClosed: boolean = false;
+  private connectedToExistingBrowser: boolean = false;
+  /** PID of the Chrome child process launched by puppeteer, used for force-kill fallback. */
+  private chromePid: number | null = null;
+  private static readonly BROWSER_CLOSE_TIMEOUT_MS = 5000;
   constructor(config: PuppeteerConfig) {
     this.config = config;
     this.MAX_COLLECTED_URLS = config.maxCollectedUrls ?? 10000;
     this.MAX_FILES_PER_COLLECT = config.maxFilesPerCollect ?? 200;
     this.MAX_RESPONSE_SIZE = config.maxTotalContentSize ?? 512 * 1024;
     this.MAX_SINGLE_FILE_SIZE = config.maxSingleFileSize ?? 200 * 1024;
+    this.CONNECT_TIMEOUT_MS = Number(process.env.JSHOOK_CONNECT_TIMEOUT_MS) || 60000;
     this.viewport = config.viewport ?? { width: 1920, height: 1080 };
     this.userAgent =
       config.userAgent ??
@@ -60,10 +116,10 @@ export class CodeCollector {
     this.smartCollector = new SmartCodeCollector();
     this.compressor = new CodeCompressor();
     logger.info(
-      ` CodeCollector limits: maxCollect=${this.MAX_FILES_PER_COLLECT} files, maxResponse=${(this.MAX_RESPONSE_SIZE / 1024).toFixed(0)}KB, maxSingle=${(this.MAX_SINGLE_FILE_SIZE / 1024).toFixed(0)}KB`
+      ` CodeCollector limits: maxCollect=${this.MAX_FILES_PER_COLLECT} files, maxResponse=${(this.MAX_RESPONSE_SIZE / 1024).toFixed(0)}KB, maxSingle=${(this.MAX_SINGLE_FILE_SIZE / 1024).toFixed(0)}KB`,
     );
     logger.info(
-      ` Strategy: Collect ALL files -> Cache -> Return summary/partial data to fit MCP limits`
+      ` Strategy: Collect ALL files -> Cache -> Return summary/partial data to fit MCP limits`,
     );
   }
   setCacheEnabled(enabled: boolean): void {
@@ -117,55 +173,91 @@ export class CodeCollector {
     }
   }
   async init(headless?: boolean): Promise<void> {
-    if (this.browser) {
-      return;
-    }
-    // Deduplicate concurrent init calls
+    await this.launch(headless === undefined ? undefined : { headless });
+  }
+
+  async launch(overrides?: ChromeLaunchOverrides): Promise<CodeCollectorLaunchResult> {
     if (this.initPromise) {
-      return this.initPromise;
+      await this.initPromise;
     }
-    this.initPromise = this.initInner(headless);
+
+    const executablePath = this.resolveExecutablePath();
+    const launchOptions = resolveChromeLaunchOptions(
+      this.config,
+      overrides,
+      executablePath,
+      this.viewport,
+    );
+
+    // Internal callers such as collector.init() only need "a browser".
+    // If one already exists, do not silently relaunch it with default config.
+    if (this.browser && overrides === undefined) {
+      this.explicitlyClosed = false;
+      return {
+        action: 'reused',
+        launchOptions: this.currentLaunchOptions ?? launchOptions,
+      };
+    }
+
+    if (
+      this.browser &&
+      !this.connectedToExistingBrowser &&
+      sameChromeLaunchOptions(this.currentLaunchOptions, launchOptions)
+    ) {
+      this.explicitlyClosed = false;
+      return {
+        action: 'reused',
+        launchOptions,
+      };
+    }
+
+    const action: CodeCollectorLaunchResult['action'] = this.browser ? 'relaunched' : 'launched';
+    const reason = this.browser
+      ? this.connectedToExistingBrowser
+        ? 'replacing-existing-browser-connection'
+        : 'launch-options-changed'
+      : undefined;
+
+    this.explicitlyClosed = false;
+    this.initPromise = this.launchInner(launchOptions);
     try {
       await this.initPromise;
     } finally {
       this.initPromise = null;
     }
+
+    return {
+      action,
+      launchOptions,
+      ...(reason ? { reason } : {}),
+    };
   }
-  private async initInner(headless?: boolean): Promise<void> {
-    const useHeadless = headless ?? this.config.headless;
-    const executablePath = this.resolveExecutablePath();
-    const launchOptions: Parameters<typeof puppeteer.launch>[0] = {
-      headless: useHeadless,
-      args: [
-        ...(this.config.args || []),
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-blink-features=AutomationControlled',
-        '--disable-extensions',
-        '--disable-component-extensions-with-background-pages',
-        '--disable-web-security',
-        '--disable-features=IsolateOrigins,site-per-process',
-        `--window-size=${this.viewport.width},${this.viewport.height}`,
-        '--ignore-certificate-errors',
-      ],
+
+  private async launchInner(launchOptions: ResolvedChromeLaunchOptions): Promise<void> {
+    if (this.browser) {
+      await this.disposeCurrentBrowser(false);
+    }
+
+    const browserLaunchOptions: Parameters<typeof launch>[0] = {
+      headless: launchOptions.headless,
+      args: launchOptions.args,
       defaultViewport: this.viewport,
       protocolTimeout: 60000,
     };
-    if (executablePath) {
-      launchOptions.executablePath = executablePath;
+    if (launchOptions.executablePath) {
+      browserLaunchOptions.executablePath = launchOptions.executablePath;
     }
     logger.info('Initializing browser with anti-detection...');
-    this.browser = await puppeteer.launch(launchOptions);
-    this.currentHeadless = useHeadless === undefined ? true : useHeadless !== false;
+    this.browser = await launch(browserLaunchOptions);
+    this.connectedToExistingBrowser = false;
+    this.chromePid = this.browser.process()?.pid ?? null;
+    if (this.chromePid) {
+      logger.debug(`Chrome child process PID: ${this.chromePid}`);
+    }
+    this.currentHeadless = launchOptions.headless;
+    this.currentLaunchOptions = launchOptions;
     this.browser.on('disconnected', () => {
-      logger.warn('Browser disconnected');
-      this.browser = null;
-      this.currentHeadless = null;
-      if (this.cdpSession) {
-        this.cdpSession = null;
-        this.cdpListeners = {};
-      }
+      this.handleBrowserDisconnected();
     });
     logger.success('Browser initialized with enhanced anti-detection');
   }
@@ -177,7 +269,7 @@ export class CodeCollector {
       }
       throw new Error(
         `Configured browser executable was not found: ${configuredPath}. ` +
-          'Set a valid executablePath or configure CHROME_PATH / PUPPETEER_EXECUTABLE_PATH / BROWSER_EXECUTABLE_PATH.'
+          'Set a valid executablePath or configure CHROME_PATH / PUPPETEER_EXECUTABLE_PATH / BROWSER_EXECUTABLE_PATH.',
       );
     }
     const detectedPath = findBrowserExecutable();
@@ -185,68 +277,227 @@ export class CodeCollector {
       return detectedPath;
     }
     logger.info(
-      'No explicit browser executable configured. Falling back to Puppeteer-managed browser resolution.'
+      'No explicit browser executable configured. Falling back to Puppeteer-managed browser resolution.',
     );
     return undefined;
   }
-  async close(): Promise<void> {
-    await this.clearAllData();
-    if (this.browser) {
-      await this.browser.close();
-      this.browser = null;
-      this.currentHeadless = null;
-      logger.info('Browser closed and all data cleared');
+
+  private handleBrowserDisconnected(): void {
+    logger.warn('Browser disconnected');
+    this.browser = null;
+    this.currentHeadless = null;
+    this.currentLaunchOptions = null;
+    this.connectedToExistingBrowser = false;
+    this.chromePid = null;
+    void this.browserTargetSessionManager?.dispose();
+    this.browserTargetSessionManager = null;
+    if (this.cdpSession) {
+      this.cdpSession = null;
+      this.cdpListeners = {};
     }
+  }
+
+  private async disposeCurrentBrowser(markExplicitlyClosed: boolean): Promise<void> {
+    await this.clearAllData();
+    this.explicitlyClosed = markExplicitlyClosed;
+    this.activePageIndex = null;
+
+    const browser = this.browser;
+    const disconnectOnly = this.connectedToExistingBrowser;
+    const pid = this.chromePid;
+    this.browser = null;
+    this.currentHeadless = null;
+    this.currentLaunchOptions = null;
+    this.connectedToExistingBrowser = false;
+    this.chromePid = null;
+    await this.browserTargetSessionManager?.dispose();
+    this.browserTargetSessionManager = null;
+    if (this.cdpSession) {
+      this.cdpSession = null;
+      this.cdpListeners = {};
+    }
+
+    if (browser) {
+      if (disconnectOnly) {
+        await browser.disconnect();
+      } else {
+        await this.closeBrowserWithForceKill(browser, pid);
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.disposeCurrentBrowser(true);
+    logger.info('Browser closed and all data cleared');
+  }
+
+  /**
+   * Close browser with a timeout guard. If browser.close() hangs or fails,
+   * force-kill the Chrome child process by PID to prevent zombie processes.
+   */
+  private async closeBrowserWithForceKill(browser: Browser, pid: number | null): Promise<void> {
+    try {
+      await Promise.race([
+        browser.close(),
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error('browser.close() timed out')),
+            CodeCollector.BROWSER_CLOSE_TIMEOUT_MS,
+          ),
+        ),
+      ]);
+    } catch (error) {
+      logger.warn('browser.close() failed or timed out, attempting force-kill:', error);
+      CodeCollector.forceKillPid(pid);
+    }
+  }
+
+  /** Force-kill a process by PID. Safe to call with null/invalid PIDs. */
+  static forceKillPid(pid: number | null): void {
+    if (!pid) return;
+    try {
+      process.kill(pid, 'SIGKILL');
+      logger.info(`Force-killed Chrome process PID ${pid}`);
+    } catch (error) {
+      // ESRCH = process already exited, which is fine
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+        logger.warn(`Failed to force-kill Chrome PID ${pid}:`, error);
+      }
+    }
+  }
+
+  /** Get the tracked Chrome child process PID (null if not launched or already closed). */
+  getChromePid(): number | null {
+    return this.chromePid;
+  }
+  private getPageTargets(): Target[] {
+    if (!this.browser) {
+      return [];
+    }
+    return this.browser.targets().filter((target) => target.type() === 'page');
+  }
+  private async resolvePageTargetHandle(target: Target, timeoutMs = 5000): Promise<Page> {
+    const page = await Promise.race<Page | null>([
+      target.page(),
+      new Promise<null>((_, reject) => {
+        setTimeout(() => {
+          reject(
+            new PrerequisiteError(
+              `Timed out after ${timeoutMs}ms while resolving a Puppeteer Page handle from the attached Chrome target.`,
+            ),
+          );
+        }, timeoutMs);
+      }),
+    ]);
+
+    if (!page) {
+      throw new PrerequisiteError(
+        'Attached browser target does not expose a Puppeteer Page handle in the current Chrome remote debugging mode.',
+      );
+    }
+
+    return page;
+  }
+  isExistingBrowserConnection(): boolean {
+    return this.connectedToExistingBrowser;
   }
   async getActivePage(): Promise<Page> {
     if (!this.browser) {
+      if (this.explicitlyClosed) {
+        throw new PrerequisiteError(
+          'Browser was explicitly closed. Call browser_launch or browser_attach first.',
+        );
+      }
       try {
         await this.init();
       } catch (error) {
         throw new PrerequisiteError(
-          `Browser not available: ${error instanceof Error ? error.message : String(error)}`
+          `Browser not available: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
     }
-    const pages = await this.browser!.pages();
-    if (pages.length === 0) {
+    const pageTargets = this.getPageTargets();
+    if (pageTargets.length === 0) {
       return await this.browser!.newPage();
     }
-    if (this.activePageIndex !== null && this.activePageIndex < pages.length) {
-      return pages[this.activePageIndex]!;
+    if (this.activePageIndex !== null && this.activePageIndex < pageTargets.length) {
+      return await this.resolvePageTargetHandle(pageTargets[this.activePageIndex]!);
     }
-    const lastPage = pages[pages.length - 1];
-    if (!lastPage) {
+    const lastTarget = pageTargets[pageTargets.length - 1];
+    if (!lastTarget) {
       throw new Error('Failed to get active page');
     }
-    return lastPage;
+    return await this.resolvePageTargetHandle(lastTarget);
+  }
+  async getActivePageIndex(): Promise<number | null> {
+    const activePage = await this.getActivePage();
+    const resolvedPages = await this.listResolvedPages();
+    const exactMatch = resolvedPages.find((entry) => entry.page === activePage);
+    if (exactMatch) {
+      return exactMatch.index;
+    }
+
+    const activeUrl = activePage.url();
+    const urlMatch = resolvedPages.find((entry) => entry.url === activeUrl);
+    return urlMatch?.index ?? null;
   }
   async listPages(): Promise<Array<{ index: number; url: string; title: string }>> {
     if (!this.browser) {
       return [];
     }
-    const pages = await this.browser.pages();
-    const results = await Promise.all(
-      pages.map(async (page, index) => {
-        let url = '';
-        let title = '';
-        try { url = page.url(); } catch { /* best-effort metadata collection */ }
-        try { title = await page.title(); } catch { /* best-effort metadata collection */ }
-        return { index, url, title };
-      })
+    const targets = this.getPageTargets();
+    return targets.map((target, index) => ({
+      index,
+      url: target.url(),
+      title: '',
+    }));
+  }
+  async listResolvedPages(timeoutMs = 1500): Promise<ResolvedPageDescriptor[]> {
+    if (!this.browser) {
+      return [];
+    }
+
+    const targets = this.getPageTargets();
+    const pages = await Promise.all(
+      targets.map(async (target, index) => {
+        try {
+          const page = await this.resolvePageTargetHandle(target, timeoutMs);
+          let title = '';
+          try {
+            title = await Promise.race<string>([
+              page.title(),
+              new Promise<string>((resolve) => {
+                setTimeout(() => resolve(''), timeoutMs);
+              }),
+            ]);
+          } catch {
+            title = '';
+          }
+
+          return {
+            index,
+            url: target.url(),
+            title,
+            page,
+          } satisfies ResolvedPageDescriptor;
+        } catch {
+          return null;
+        }
+      }),
     );
-    return results;
+
+    return pages.filter((page): page is ResolvedPageDescriptor => page !== null);
   }
   async selectPage(index: number): Promise<void> {
     if (!this.browser) {
       throw new Error('Browser not connected');
     }
-    const pages = await this.browser.pages();
+    const pages = await this.listPages();
     if (index < 0 || index >= pages.length) {
       throw new Error(`Page index ${index} out of range (0-${pages.length - 1})`);
     }
     this.activePageIndex = index;
-    logger.info(`Active page set to index ${index}: ${pages[index]!.url()}`);
+    logger.info(`Active page set to index ${index}: ${pages[index]!.url}`);
   }
   async createPage(url?: string): Promise<Page> {
     if (!this.browser) {
@@ -298,6 +549,9 @@ export class CodeCollector {
     pagesCount: number;
     version?: string;
     effectiveHeadless?: boolean;
+    launchSource?: 'launched' | 'attached';
+    v8NativeSyntaxEnabled?: boolean;
+    launchArgs?: string[];
   }> {
     if (!this.browser) {
       return {
@@ -306,13 +560,16 @@ export class CodeCollector {
       };
     }
     try {
-      const pages = await this.browser.pages();
       const version = await this.browser.version();
+      const pages = this.getPageTargets();
       return {
         running: true,
         pagesCount: pages.length,
         version,
         effectiveHeadless: this.currentHeadless ?? undefined,
+        launchSource: this.connectedToExistingBrowser ? 'attached' : 'launched',
+        v8NativeSyntaxEnabled: this.currentLaunchOptions?.v8NativeSyntaxEnabled,
+        launchArgs: this.currentLaunchOptions?.args ? [...this.currentLaunchOptions.args] : [],
       };
     } catch (error) {
       logger.debug('Browser not running or disconnected:', error);
@@ -325,11 +582,18 @@ export class CodeCollector {
   async collect(options: CollectCodeOptions): Promise<CollectCodeResult> {
     // Serialize concurrent collect calls to avoid cdpSession race conditions
     while (this.collectLock) {
-      try { await this.collectLock; } catch { /* ignore predecessor failures */ }
+      try {
+        await this.collectLock;
+      } catch {
+        /* ignore predecessor failures */
+      }
     }
     let resolve!: (v: CollectCodeResult) => void;
     let reject!: (e: unknown) => void;
-    this.collectLock = new Promise<CollectCodeResult>((res, rej) => { resolve = res; reject = rej; });
+    this.collectLock = new Promise<CollectCodeResult>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
     try {
       const result = await this.collectInner(options);
       resolve(result);
@@ -351,7 +615,7 @@ export class CodeCollector {
     page: Page,
     url: string,
     options: NonNullable<Parameters<Page['goto']>[1]>,
-    maxRetries = 3
+    maxRetries = 3,
   ): Promise<void> {
     return navigateWithRetryImpl(page, url, options, maxRetries);
   }
@@ -361,32 +625,82 @@ export class CodeCollector {
   async collectPageMetadata(page: Page): Promise<Record<string, unknown>> {
     return collectPageMetadataImpl(page);
   }
-  async connect(endpoint: string): Promise<void> {
-    if (this.browser) {
-      try { await this.browser.disconnect(); } catch { /* best-effort cleanup */ }
-      this.browser = null;
-      this.currentHeadless = null;
+  private async resolveConnectOptions(
+    endpointOrOptions: string | ChromeConnectOptions,
+  ): Promise<{ browserWSEndpoint?: string; browserURL?: string }> {
+    return resolveConnectOptionsImpl(endpointOrOptions);
+  }
+
+  private async connectWithTimeout(
+    connectOptions: { browserWSEndpoint?: string; browserURL?: string },
+    target: string,
+    endpointOrOptions: string | ChromeConnectOptions,
+  ): Promise<Browser> {
+    return connectWithTimeoutImpl(
+      connectOptions,
+      target,
+      endpointOrOptions,
+      this.CONNECT_TIMEOUT_MS,
+      this.connectAttemptRef,
+    );
+  }
+
+  async connect(endpointOrOptions: string | ChromeConnectOptions): Promise<void> {
+    this.explicitlyClosed = false;
+    if (this.browser || this.browserTargetSessionManager || this.cdpSession) {
+      await this.disposeCurrentBrowser(false);
     }
-    this.activePageIndex = null;
-    logger.info(`Connecting to existing browser: ${endpoint}`);
-    const connectOptions =
-      endpoint.startsWith('ws://') || endpoint.startsWith('wss://')
-        ? { browserWSEndpoint: endpoint }
-        : { browserURL: endpoint };
-    this.browser = await puppeteer.connect(connectOptions);
+    const connectOptions = await this.resolveConnectOptions(endpointOrOptions);
+    const target =
+      connectOptions.browserWSEndpoint ??
+      connectOptions.browserURL ??
+      'auto-detected Chrome debugging endpoint';
+    logger.info(`Connecting to existing browser: ${target}`);
+    this.browser = await this.connectWithTimeout(connectOptions, target, endpointOrOptions);
+    this.connectedToExistingBrowser = true;
+    this.currentLaunchOptions = null;
     this.browser.on('disconnected', () => {
-      logger.warn('Browser disconnected');
-      this.browser = null;
-      this.currentHeadless = null;
-      if (this.cdpSession) {
-        this.cdpSession = null;
-        this.cdpListeners = {};
-      }
+      this.handleBrowserDisconnected();
     });
     logger.success('Connected to existing browser successfully');
   }
   getBrowser(): Browser | null {
     return this.browser;
+  }
+
+  getBrowserTargetSessionManager(): BrowserTargetSessionManager {
+    if (!this.browserTargetSessionManager) {
+      this.browserTargetSessionManager = new BrowserTargetSessionManager(() => this.browser);
+    }
+    return this.browserTargetSessionManager;
+  }
+
+  async listCdpTargets(filters?: {
+    type?: string;
+    types?: string[];
+    targetId?: string;
+    urlPattern?: string;
+    titlePattern?: string;
+    attachedOnly?: boolean;
+    discoverOOPIF?: boolean;
+  }): Promise<BrowserTargetInfo[]> {
+    return await this.getBrowserTargetSessionManager().listTargets(filters);
+  }
+
+  async attachCdpTarget(targetId: string): Promise<BrowserTargetInfo> {
+    return await this.getBrowserTargetSessionManager().attach(targetId);
+  }
+
+  async detachCdpTarget(): Promise<boolean> {
+    return await this.getBrowserTargetSessionManager().detach();
+  }
+
+  getAttachedTargetSession(): CDPSessionLike | null {
+    return this.browserTargetSessionManager?.getAttachedTargetSession() ?? null;
+  }
+
+  getAttachedTargetInfo(): BrowserTargetInfo | null {
+    return this.browserTargetSessionManager?.getAttachedTargetInfo() ?? null;
   }
   getCollectionStats(): {
     totalCollected: number;
@@ -408,31 +722,15 @@ export class CodeCollector {
     truncated?: boolean;
     originalSize?: number;
   }> {
-    const summaries = Array.from(this.collectedFilesCache.values()).map((file) => ({
-      url: file.url,
-      size: file.size,
-      type: file.type,
-      truncated:
-        typeof file.metadata?.truncated === 'boolean' ? file.metadata.truncated : undefined,
-      originalSize:
-        typeof file.metadata?.originalSize === 'number' ? file.metadata.originalSize : undefined,
-    }));
-    logger.info(`Returning summary of ${summaries.length} collected files`);
-    return summaries;
+    return getCollectedFilesSummaryImpl(this.collectedFilesCache);
   }
   getFileByUrl(url: string): CodeFile | null {
-    const file = this.collectedFilesCache.get(url);
-    if (file) {
-      logger.info(`Returning file: ${url} (${(file.size / 1024).toFixed(2)} KB)`);
-      return file;
-    }
-    logger.warn(`File not found: ${url}`);
-    return null;
+    return getFileByUrlImpl(this.collectedFilesCache, url);
   }
   getFilesByPattern(
     pattern: string,
     limit: number = 20,
-    maxTotalSize: number = this.MAX_RESPONSE_SIZE
+    maxTotalSize: number = this.MAX_RESPONSE_SIZE,
   ): {
     files: CodeFile[];
     totalSize: number;
@@ -440,75 +738,17 @@ export class CodeCollector {
     returned: number;
     truncated: boolean;
   } {
-    const regex = new RegExp(pattern);
-    const matched: CodeFile[] = [];
-    for (const file of this.collectedFilesCache.values()) {
-      if (regex.test(file.url)) {
-        matched.push(file);
-      }
-    }
-    const returned: CodeFile[] = [];
-    let totalSize = 0;
-    let truncated = false;
-    for (let i = 0; i < matched.length && i < limit; i++) {
-      const file = matched[i];
-      if (file && totalSize + file.size <= maxTotalSize) {
-        returned.push(file);
-        totalSize += file.size;
-      } else {
-        truncated = true;
-        break;
-      }
-    }
-    if (truncated || matched.length > limit) {
-      logger.warn(
-        `Pattern "${pattern}" matched ${matched.length} files, returning ${returned.length} (limited by size/count)`
-      );
-    }
-    logger.info(
-      ` Pattern "${pattern}": matched ${matched.length}, returning ${returned.length} files (${(totalSize / 1024).toFixed(2)} KB)`
-    );
-    return {
-      files: returned,
-      totalSize,
-      matched: matched.length,
-      returned: returned.length,
-      truncated,
-    };
+    return getFilesByPatternImpl(this.collectedFilesCache, pattern, limit, maxTotalSize);
   }
   getTopPriorityFiles(
     topN: number = 10,
-    maxTotalSize: number = this.MAX_RESPONSE_SIZE
+    maxTotalSize: number = this.MAX_RESPONSE_SIZE,
   ): {
     files: CodeFile[];
     totalSize: number;
     totalFiles: number;
   } {
-    const allFiles = Array.from(this.collectedFilesCache.values());
-    const scoredFiles = allFiles.map((file) => ({
-      file,
-      score: calculatePriorityScore(file),
-    }));
-    scoredFiles.sort((a, b) => b.score - a.score);
-    const selected: CodeFile[] = [];
-    let totalSize = 0;
-    for (let i = 0; i < Math.min(topN, scoredFiles.length); i++) {
-      const item = scoredFiles[i];
-      if (item && item.file && totalSize + item.file.size <= maxTotalSize) {
-        selected.push(item.file);
-        totalSize += item.file.size;
-      } else {
-        break;
-      }
-    }
-    logger.info(
-      `Returning top ${selected.length}/${allFiles.length} priority files (${(totalSize / 1024).toFixed(2)} KB)`
-    );
-    return {
-      files: selected,
-      totalSize,
-      totalFiles: allFiles.length,
-    };
+    return getTopPriorityFilesImpl(this.collectedFilesCache, topN, maxTotalSize);
   }
   clearCollectedFilesCache(): void {
     const count = this.collectedFilesCache.size;

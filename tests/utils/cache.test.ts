@@ -44,7 +44,7 @@ describe('CacheManager', () => {
 
     expect(mkdirSpy).toHaveBeenCalledWith('/tmp/jshookcp-cache', { recursive: true });
     expect(loggerState.debug).toHaveBeenCalledWith(
-      'Cache directory initialized: /tmp/jshookcp-cache'
+      'Cache directory initialized: /tmp/jshookcp-cache',
     );
   });
 
@@ -71,7 +71,7 @@ describe('CacheManager', () => {
 
   it('expires stale entries and removes cache file', async () => {
     vi.spyOn(fs, 'readFile').mockResolvedValue(
-      JSON.stringify({ timestamp: Date.now() - 5_000, value: { old: true } })
+      JSON.stringify({ timestamp: Date.now() - 5_000, value: { old: true } }),
     );
     const unlinkSpy = vi.spyOn(fs, 'unlink').mockResolvedValue(undefined);
     const manager = new CacheManager(createConfig({ ttl: 1 }));
@@ -103,7 +103,9 @@ describe('CacheManager', () => {
     await expect(manager.delete('missing-key')).resolves.toBeUndefined();
     expect(loggerState.warn).not.toHaveBeenCalled();
 
-    unlinkSpy.mockRejectedValueOnce(Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+    unlinkSpy.mockRejectedValueOnce(
+      Object.assign(new Error('permission denied'), { code: 'EACCES' }),
+    );
     await expect(manager.delete('forbidden-key')).resolves.toBeUndefined();
     expect(loggerState.warn).toHaveBeenCalledTimes(1);
   });

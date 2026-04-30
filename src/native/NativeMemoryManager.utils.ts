@@ -1,9 +1,19 @@
-import { PAGE, MEM, MEM_TYPE, type MemoryBasicInfo } from '@native/Win32API';
+import {
+  PAGE,
+  MEM,
+  MEM_TYPE,
+  isKoffiAvailable as isWin32KoffiAvailable,
+  type MemoryBasicInfo,
+} from '@native/Win32API';
 import type { NativePatternType } from '@native/NativeMemoryManager.types';
+
+export function isKoffiAvailable(): boolean {
+  return isWin32KoffiAvailable();
+}
 
 export function parsePattern(
   pattern: string,
-  patternType: NativePatternType
+  patternType: NativePatternType,
 ): { patternBytes: number[]; mask: number[] } {
   const patternBytes: number[] = [];
   const mask: number[] = [];
@@ -69,12 +79,111 @@ export function parsePattern(
       mask.push(...strBuf.map(() => 1));
       break;
     }
+    case 'byte': {
+      const byteVal = parseInt(pattern) & 0xff;
+      patternBytes.push(byteVal);
+      mask.push(1);
+      break;
+    }
+    case 'int8': {
+      const int8Val = parseInt(pattern);
+      const buf8 = Buffer.allocUnsafe(1);
+      buf8.writeInt8(int8Val, 0);
+      patternBytes.push(...buf8);
+      mask.push(1);
+      break;
+    }
+    case 'int16': {
+      const int16Val = parseInt(pattern);
+      const buf16s = Buffer.allocUnsafe(2);
+      buf16s.writeInt16LE(int16Val, 0);
+      patternBytes.push(...buf16s);
+      mask.push(1, 1);
+      break;
+    }
+    case 'uint16': {
+      const uint16Val = parseInt(pattern);
+      const buf16u = Buffer.allocUnsafe(2);
+      buf16u.writeUInt16LE(uint16Val, 0);
+      patternBytes.push(...buf16u);
+      mask.push(1, 1);
+      break;
+    }
+    case 'uint32': {
+      const uint32Val = parseInt(pattern) >>> 0;
+      const buf32u = Buffer.allocUnsafe(4);
+      buf32u.writeUInt32LE(uint32Val, 0);
+      patternBytes.push(...buf32u);
+      mask.push(1, 1, 1, 1);
+      break;
+    }
+    case 'uint64':
+    case 'pointer': {
+      const uint64Val = BigInt(pattern);
+      const buf64u = Buffer.allocUnsafe(8);
+      buf64u.writeBigUInt64LE(uint64Val, 0);
+      patternBytes.push(...buf64u);
+      mask.push(1, 1, 1, 1, 1, 1, 1, 1);
+      break;
+    }
   }
 
   return { patternBytes, mask };
 }
 
+function findExactPatternBMH(buffer: Buffer, pattern: number[]): number[] {
+  const matches: number[] = [];
+  const patternLength = pattern.length;
+
+  if (patternLength === 0 || buffer.length < patternLength) {
+    return matches;
+  }
+
+  const lastIndex = patternLength - 1;
+  const skipTable = new Uint32Array(256);
+  skipTable.fill(patternLength);
+
+  for (let i = 0; i < lastIndex; i++) {
+    const patternByte = pattern[i];
+    if (patternByte !== undefined) {
+      skipTable[patternByte] = lastIndex - i;
+    }
+  }
+
+  let offset = 0;
+  while (offset <= buffer.length - patternLength) {
+    let patternIndex = lastIndex;
+
+    while (patternIndex >= 0 && buffer[offset + patternIndex] === pattern[patternIndex]) {
+      patternIndex--;
+    }
+
+    if (patternIndex < 0) {
+      matches.push(offset);
+      offset += 1;
+      continue;
+    }
+
+    const skipByte = buffer[offset + lastIndex];
+    if (skipByte === undefined) {
+      break;
+    }
+
+    offset += skipTable[skipByte] ?? patternLength;
+  }
+
+  return matches;
+}
+
 export function findPatternInBuffer(buffer: Buffer, pattern: number[], mask: number[]): number[] {
+  if (pattern.length === 0) {
+    return [];
+  }
+
+  if (mask.every((value) => value === 1)) {
+    return findExactPatternBMH(buffer, pattern);
+  }
+
   const matches: number[] = [];
 
   for (let i = 0; i <= buffer.length - pattern.length; i++) {

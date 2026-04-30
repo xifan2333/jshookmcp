@@ -1,27 +1,26 @@
-// Browser tool facade that composes focused handler modules and routes calls.
+// Browser tool facade: composes handler modules and routes calls.
 
 import type { CodeCollector } from '@server/domains/shared/modules';
 import type { PageController } from '@server/domains/shared/modules';
-import type { DOMInspector } from '@server/domains/shared/modules';
+
 import type { ScriptManager } from '@server/domains/shared/modules';
 import type { ConsoleMonitor } from '@server/domains/shared/modules';
 import { AICaptchaDetector } from '@server/domains/shared/modules';
-import { LLMService } from '@services/LLMService';
+import { argString } from '@server/domains/shared/parse-args';
 import { DetailedDataManager } from '@utils/DetailedDataManager';
+import { getConfig } from '@utils/config';
 import { resolveOutputDirectory } from '@utils/outputPaths';
 import { logger } from '@utils/logger';
-import { CamoufoxBrowserManager } from '@server/domains/shared/modules';
+import { type CamoufoxBrowserManager } from '@server/domains/shared/modules';
+import type { EventBus, ServerEventMap } from '@server/EventBus';
 
-// Import handler modules
 import { BrowserControlHandlers } from '@server/domains/browser/handlers/browser-control';
 import { CamoufoxBrowserHandlers } from '@server/domains/browser/handlers/camoufox-browser';
 import { PageNavigationHandlers } from '@server/domains/browser/handlers/page-navigation';
 import { PageInteractionHandlers } from '@server/domains/browser/handlers/page-interaction';
 import { PageEvaluationHandlers } from '@server/domains/browser/handlers/page-evaluation';
 import { PageDataHandlers } from '@server/domains/browser/handlers/page-data';
-import { DOMQueryHandlers } from '@server/domains/browser/handlers/dom-query';
-import { DOMStyleHandlers } from '@server/domains/browser/handlers/dom-style';
-import { DOMSearchHandlers } from '@server/domains/browser/handlers/dom-search';
+
 import { ConsoleHandlers } from '@server/domains/browser/handlers/console-handlers';
 import { ScriptManagementHandlers } from '@server/domains/browser/handlers/script-management';
 import { CaptchaHandlers } from '@server/domains/browser/handlers/captcha-handlers';
@@ -29,8 +28,11 @@ import { StealthInjectionHandlers } from '@server/domains/browser/handlers/steal
 import { FrameworkStateHandlers } from '@server/domains/browser/handlers/framework-state';
 import { IndexedDBDumpHandlers } from '@server/domains/browser/handlers/indexeddb-dump';
 import { DetailedDataHandlers } from '@server/domains/browser/handlers/detailed-data';
-import { JSHeapSearchHandlers } from '@server/domains/browser/handlers/js-heap';
-import { TabWorkflowHandlers } from '@server/domains/browser/handlers/tab-workflow';
+import { TargetEvaluationHandlers } from '@server/domains/browser/handlers/target-evaluation';
+import { TargetControlHandlers } from '@server/domains/browser/handlers/target-control';
+import { type JSHeapSearchHandlers } from '@server/domains/browser/handlers/js-heap';
+import { type TabWorkflowHandlers } from '@server/domains/browser/handlers/tab-workflow';
+import { type JsdomHandlers } from '@server/domains/browser/handlers/jsdom-tools';
 import { initializeBrowserHandlerModules } from '@server/domains/browser/handlers/facade-initializer';
 import type { TabRegistry } from '@modules/browser/TabRegistry';
 import {
@@ -40,8 +42,9 @@ import {
 } from '@server/domains/browser/handlers/human-behavior';
 import {
   handleCaptchaVisionSolve,
-  handleTurnstileSolve,
+  handleWidgetChallengeSolve,
 } from '@server/domains/browser/handlers/captcha-solver';
+import { handleCaptchaSolverCapabilities } from '@server/domains/browser/handlers/captcha-capabilities';
 import {
   type CamoufoxPage,
   handleCamoufoxLaunchFlow,
@@ -49,33 +52,30 @@ import {
 } from '@server/domains/browser/handlers/camoufox-flow';
 
 export class BrowserToolHandlers {
-  // Core dependencies
-  private collector: CodeCollector;
-  private pageController: PageController;
-  private domInspector: DOMInspector;
-  private scriptManager: ScriptManager;
-  private consoleMonitor: ConsoleMonitor;
-  private captchaDetector: AICaptchaDetector;
-  private detailedDataManager: DetailedDataManager;
-  private camoufoxManager: CamoufoxBrowserManager | null = null;
+  protected collector: CodeCollector;
+  protected pageController: PageController;
 
-  // State
-  private activeDriver: 'chrome' | 'camoufox' = 'chrome';
-  private camoufoxPage: CamoufoxPage | null = null;
+  protected scriptManager: ScriptManager;
+  protected consoleMonitor: ConsoleMonitor;
+  protected captchaDetector: AICaptchaDetector;
+  protected detailedDataManager: DetailedDataManager;
+  protected camoufoxManager: CamoufoxBrowserManager | null = null;
+
+  protected activeDriver: 'chrome' | 'camoufox' = 'chrome';
+  protected camoufoxPage: CamoufoxPage | null = null;
   private autoDetectCaptcha: boolean = true;
   private autoSwitchHeadless: boolean = true;
   private captchaTimeout: number = 300000;
 
-  // Handler modules
   private browserControl: BrowserControlHandlers;
+  private targetControl: TargetControlHandlers;
   private camoufoxBrowser: CamoufoxBrowserHandlers;
   private pageNavigation: PageNavigationHandlers;
   private pageInteraction: PageInteractionHandlers;
   private pageEvaluation: PageEvaluationHandlers;
+  private targetEvaluation: TargetEvaluationHandlers;
   private pageData: PageDataHandlers;
-  private domQuery: DOMQueryHandlers;
-  private domStyle: DOMStyleHandlers;
-  private domSearch: DOMSearchHandlers;
+
   private consoleHandlers: ConsoleHandlers;
   private scriptManagement: ScriptManagementHandlers;
   private captchaHandlers: CaptchaHandlers;
@@ -85,35 +85,37 @@ export class BrowserToolHandlers {
   private jsHeapSearch: JSHeapSearchHandlers;
   private tabWorkflow: TabWorkflowHandlers;
   private detailedData: DetailedDataHandlers;
+  private jsdomHandlers: JsdomHandlers;
   private _tabRegistry: TabRegistry;
 
   constructor(
     collector: CodeCollector,
     pageController: PageController,
-    domInspector: DOMInspector,
+
     scriptManager: ScriptManager,
     consoleMonitor: ConsoleMonitor,
-    llmService: LLMService
+    eventBus?: EventBus<ServerEventMap>,
   ) {
     this.collector = collector;
     this.pageController = pageController;
-    this.domInspector = domInspector;
+
     this.scriptManager = scriptManager;
     this.consoleMonitor = consoleMonitor;
 
     const screenshotDir = resolveOutputDirectory(
-      process.env.CAPTCHA_SCREENSHOT_DIR,
-      'screenshots/captcha'
+      getConfig().paths.captchaScreenshotDir,
+      'screenshots/captcha',
     );
-    this.captchaDetector = new AICaptchaDetector(llmService, screenshotDir);
+    this.captchaDetector = new AICaptchaDetector(screenshotDir);
     this.detailedDataManager = DetailedDataManager.getInstance();
 
     const modules = initializeBrowserHandlerModules({
       collector: this.collector,
       pageController: this.pageController,
-      domInspector: this.domInspector,
+
       scriptManager: this.scriptManager,
       consoleMonitor: this.consoleMonitor,
+      eventBus,
       captchaDetector: this.captchaDetector,
       detailedDataManager: this.detailedDataManager,
       getActiveDriver: () => this.activeDriver,
@@ -138,14 +140,14 @@ export class BrowserToolHandlers {
     });
 
     this.browserControl = modules.browserControl;
+    this.targetControl = modules.targetControl;
     this.camoufoxBrowser = modules.camoufoxBrowser;
     this.pageNavigation = modules.pageNavigation;
     this.pageInteraction = modules.pageInteraction;
     this.pageEvaluation = modules.pageEvaluation;
+    this.targetEvaluation = modules.targetEvaluation;
     this.pageData = modules.pageData;
-    this.domQuery = modules.domQuery;
-    this.domStyle = modules.domStyle;
-    this.domSearch = modules.domSearch;
+
     this.consoleHandlers = modules.consoleHandlers;
     this.scriptManagement = modules.scriptManagement;
     this.captchaHandlers = modules.captchaHandlers;
@@ -155,6 +157,7 @@ export class BrowserToolHandlers {
     this.jsHeapSearch = modules.jsHeapSearch;
     this.tabWorkflow = modules.tabWorkflow;
     this.detailedData = modules.detailedData;
+    this.jsdomHandlers = modules.jsdomHandlers;
     this._tabRegistry = modules.tabRegistry;
   }
 
@@ -166,7 +169,9 @@ export class BrowserToolHandlers {
   /** Get or create camoufox page (Playwright Page). */
   private async getCamoufoxPage(): Promise<CamoufoxPage> {
     if (!this.camoufoxManager) {
-      throw new Error('Camoufox browser not launched. Call browser_launch(driver="camoufox") first.');
+      throw new Error(
+        'Camoufox browser not launched. Call browser_launch(driver="camoufox") first.',
+      );
     }
     if (!this.camoufoxPage) {
       this.camoufoxPage = (await this.camoufoxManager.newPage()) as CamoufoxPage;
@@ -189,9 +194,9 @@ export class BrowserToolHandlers {
     }
   }
 
-  // ============ Browser Control ============
+  // ── Browser Control ──
   async handleBrowserLaunch(args: Record<string, unknown>) {
-    const driver = (args.driver as string) || 'chrome';
+    const driver = argString(args, 'driver', 'chrome');
 
     if (driver === 'camoufox') {
       return this.handleCamoufoxLaunch(args);
@@ -208,12 +213,15 @@ export class BrowserToolHandlers {
   async handleBrowserClose(args: Record<string, unknown>) {
     if (this.activeDriver === 'camoufox' && this.camoufoxManager) {
       await this.closeCamoufox();
+      await this.browserControl.handleBrowserClose(args);
       this.activeDriver = 'chrome';
       return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({ success: true, message: 'Camoufox browser closed' }, null, 2),
-        }],
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ success: true, message: 'Camoufox browser closed' }, null, 2),
+          },
+        ],
       };
     }
     return this.browserControl.handleBrowserClose(args);
@@ -221,16 +229,23 @@ export class BrowserToolHandlers {
 
   async handleBrowserStatus(args: Record<string, unknown>) {
     if (this.activeDriver === 'camoufox') {
-      const running = !!(this.camoufoxManager?.getBrowser());
+      const running = !!this.camoufoxManager?.getBrowser();
       return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({
-            driver: 'camoufox',
-            running,
-            hasActivePage: !!this.camoufoxPage,
-          }, null, 2),
-        }],
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                success: true,
+                driver: 'camoufox',
+                running,
+                hasActivePage: !!this.camoufoxPage,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
       };
     }
     return this.browserControl.handleBrowserStatus(args);
@@ -240,8 +255,24 @@ export class BrowserToolHandlers {
     return this.browserControl.handleBrowserListTabs(args);
   }
 
+  async handleBrowserListCdpTargets(args: Record<string, unknown>) {
+    return this.targetControl.handleBrowserListCdpTargets(args);
+  }
+
   async handleBrowserSelectTab(args: Record<string, unknown>) {
     return this.browserControl.handleBrowserSelectTab(args);
+  }
+
+  async handleBrowserAttachCdpTarget(args: Record<string, unknown>) {
+    return this.targetControl.handleBrowserAttachCdpTarget(args);
+  }
+
+  async handleBrowserDetachCdpTarget(args: Record<string, unknown>) {
+    return this.targetControl.handleBrowserDetachCdpTarget(args);
+  }
+
+  async handleBrowserEvaluateCdpTarget(args: Record<string, unknown>) {
+    return this.targetEvaluation.handleBrowserEvaluateCdpTarget(args);
   }
 
   async handleBrowserAttach(args: Record<string, unknown>) {
@@ -252,7 +283,18 @@ export class BrowserToolHandlers {
     return this.browserControl.handleBrowserAttach(args);
   }
 
-  // ============ Camoufox Server ============
+  // ── Camoufox Server ──
+  async handleCamoufoxServerDispatch(args: Record<string, unknown>) {
+    const action = String(args['action'] ?? '');
+    switch (action) {
+      case 'close':
+        return this.camoufoxBrowser.handleCamoufoxServerClose(args);
+      case 'status':
+        return this.camoufoxBrowser.handleCamoufoxServerStatus(args);
+      default:
+        return this.camoufoxBrowser.handleCamoufoxServerLaunch(args);
+    }
+  }
   async handleCamoufoxServerLaunch(args: Record<string, unknown>) {
     return this.camoufoxBrowser.handleCamoufoxServerLaunch(args);
   }
@@ -265,7 +307,7 @@ export class BrowserToolHandlers {
     return this.camoufoxBrowser.handleCamoufoxServerStatus(args);
   }
 
-  // ============ Page Navigation ============
+  // ── Page Navigation ──
   async handlePageNavigate(args: Record<string, unknown>) {
     if (this.activeDriver === 'camoufox') {
       return this.handleCamoufoxNavigate(args);
@@ -285,7 +327,7 @@ export class BrowserToolHandlers {
     return this.pageNavigation.handlePageForward(args);
   }
 
-  // ============ Page Interaction ============
+  // ── Page Interaction ──
   async handlePageClick(args: Record<string, unknown>) {
     return this.pageInteraction.handlePageClick(args);
   }
@@ -310,7 +352,7 @@ export class BrowserToolHandlers {
     return this.pageInteraction.handlePagePressKey(args);
   }
 
-  // ============ Page Evaluation ============
+  // ── Page Evaluation ──
   async handlePageEvaluate(args: Record<string, unknown>) {
     return this.pageEvaluation.handlePageEvaluate(args);
   }
@@ -327,21 +369,50 @@ export class BrowserToolHandlers {
     return this.pageEvaluation.handlePageWaitForSelector(args);
   }
 
-  // ============ Page Data ============
-  async handlePageGetPerformance(args: Record<string, unknown>) {
-    return this.pageData.handlePageGetPerformance(args);
-  }
+  // ── Page Data ──
 
-  async handlePageSetCookies(args: Record<string, unknown>) {
-    return this.pageData.handlePageSetCookies(args);
-  }
-
-  async handlePageGetCookies(args: Record<string, unknown>) {
-    return this.pageData.handlePageGetCookies(args);
-  }
-
-  async handlePageClearCookies(args: Record<string, unknown>) {
-    return this.pageData.handlePageClearCookies(args);
+  async handlePageCookiesDispatch(args: Record<string, unknown>) {
+    const action = String(args['action'] ?? '');
+    switch (action) {
+      case 'get':
+        return this.pageData.handlePageGetCookies(args);
+      case 'set':
+        return this.pageData.handlePageSetCookies(args);
+      case 'clear': {
+        const expectedCount = args['expectedCount'];
+        if (typeof expectedCount !== 'number' || expectedCount < 0) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: 'action=clear requires expectedCount (number). Call action=get first to obtain the current cookie count.',
+              },
+            ],
+            isError: true,
+          };
+        }
+        const current = await this.pageData.getPageCookieCount();
+        if (current !== expectedCount) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Cookie count mismatch: expected ${expectedCount} but found ${current}. Call action=get to refresh, then retry with the correct count.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        return this.pageData.handlePageClearCookies(args);
+      }
+      default:
+        return {
+          content: [
+            { type: 'text', text: `Invalid action: "${action}". Expected one of: get, set, clear` },
+          ],
+          isError: true,
+        };
+    }
   }
 
   async handlePageSetViewport(args: Record<string, unknown>) {
@@ -352,66 +423,26 @@ export class BrowserToolHandlers {
     return this.pageData.handlePageEmulateDevice(args);
   }
 
-  async handlePageGetLocalStorage(args: Record<string, unknown>) {
-    return this.pageData.handlePageGetLocalStorage(args);
+  async handlePageLocalStorageDispatch(args: Record<string, unknown>) {
+    const action = String(args['action'] ?? '');
+    switch (action) {
+      case 'get':
+        return this.pageData.handlePageGetLocalStorage(args);
+      case 'set':
+        return this.pageData.handlePageSetLocalStorage(args);
+      default:
+        return {
+          content: [
+            { type: 'text', text: `Invalid action: "${action}". Expected one of: get, set` },
+          ],
+          isError: true,
+        };
+    }
   }
 
-  async handlePageSetLocalStorage(args: Record<string, unknown>) {
-    return this.pageData.handlePageSetLocalStorage(args);
-  }
-
-  async handlePageGetAllLinks(args: Record<string, unknown>) {
-    return this.pageData.handlePageGetAllLinks(args);
-  }
-
-  // ============ DOM Query ============
-  async handleDOMQuerySelector(args: Record<string, unknown>) {
-    return this.domQuery.handleDOMQuerySelector(args);
-  }
-
-  async handleDOMQueryAll(args: Record<string, unknown>) {
-    return this.domQuery.handleDOMQueryAll(args);
-  }
-
-  async handleDOMGetStructure(args: Record<string, unknown>) {
-    const structure = await this.domInspector.getStructure(
-      (args.maxDepth as number) ?? 3,
-      (args.includeText as boolean) ?? true
-    );
-    const processedStructure = this.detailedDataManager.smartHandle(structure, 51200);
-    return {
-      content: [{
-        type: 'text',
-        text: JSON.stringify(processedStructure, null, 2),
-      }],
-    };
-  }
-
-  async handleDOMFindClickable(args: Record<string, unknown>) {
-    return this.domQuery.handleDOMFindClickable(args);
-  }
-
-  // ============ DOM Style ============
-  async handleDOMGetComputedStyle(args: Record<string, unknown>) {
-    return this.domStyle.handleDOMGetComputedStyle(args);
-  }
-
-  async handleDOMIsInViewport(args: Record<string, unknown>) {
-    return this.domStyle.handleDOMIsInViewport(args);
-  }
-
-  // ============ DOM Search ============
-  async handleDOMFindByText(args: Record<string, unknown>) {
-    return this.domSearch.handleDOMFindByText(args);
-  }
-
-  async handleDOMGetXPath(args: Record<string, unknown>) {
-    return this.domSearch.handleDOMGetXPath(args);
-  }
-
-  // ============ Console ============
-  async handleConsoleEnable(args: Record<string, unknown>) {
-    return this.consoleHandlers.handleConsoleEnable(args);
+  // ── Console ──
+  async handleConsoleMonitor(args: Record<string, unknown>) {
+    return this.consoleHandlers.handleConsoleMonitor(args);
   }
 
   async handleConsoleGetLogs(args: Record<string, unknown>) {
@@ -422,7 +453,7 @@ export class BrowserToolHandlers {
     return this.consoleHandlers.handleConsoleExecute(args);
   }
 
-  // ============ Script Management ============
+  // ── Script Management ──
   async handleGetAllScripts(args: Record<string, unknown>) {
     return this.scriptManagement.handleGetAllScripts(args);
   }
@@ -431,7 +462,7 @@ export class BrowserToolHandlers {
     return this.scriptManagement.handleGetScriptSource(args);
   }
 
-  // ============ CAPTCHA ============
+  // ── CAPTCHA ──
   async handleCaptchaDetect(args: Record<string, unknown>) {
     return this.captchaHandlers.handleCaptchaDetect(args);
   }
@@ -444,7 +475,7 @@ export class BrowserToolHandlers {
     return this.captchaHandlers.handleCaptchaConfig(args);
   }
 
-  // ============ Stealth ============
+  // ── Stealth ──
   async handleStealthInject(args: Record<string, unknown>) {
     return this.stealthInjection.handleStealthInject(args);
   }
@@ -453,32 +484,48 @@ export class BrowserToolHandlers {
     return this.stealthInjection.handleStealthSetUserAgent(args);
   }
 
-  // ============ Framework State ============
+  async handleStealthConfigureJitter(args: Record<string, unknown>) {
+    return this.stealthInjection.handleStealthConfigureJitter(args);
+  }
+
+  async handleStealthGenerateFingerprint(args: Record<string, unknown>) {
+    return this.stealthInjection.handleStealthGenerateFingerprint(args);
+  }
+
+  async handleStealthVerify(args: Record<string, unknown>) {
+    return this.stealthInjection.handleStealthVerify(args);
+  }
+
+  async handleCamoufoxGeolocation(args: Record<string, unknown>) {
+    return this.stealthInjection.handleCamoufoxGeolocation(args);
+  }
+
+  // ── Framework State ──
   async handleFrameworkStateExtract(args: Record<string, unknown>) {
     return this.frameworkState.handleFrameworkStateExtract(args);
   }
 
-  // ============ IndexedDB ============
+  // ── IndexedDB ──
   async handleIndexedDBDump(args: Record<string, unknown>) {
     return this.indexedDBDump.handleIndexedDBDump(args);
   }
 
-  // ============ JS Heap Search ============
+  // ── JS Heap Search ──
   async handleJSHeapSearch(args: Record<string, unknown>) {
     return this.jsHeapSearch.handleJSHeapSearch(args);
   }
 
-  // ============ Tab Workflow ============
+  // ── Tab Workflow ──
   async handleTabWorkflow(args: Record<string, unknown>) {
     return this.tabWorkflow.handleTabWorkflow(args);
   }
 
-  // ============ Detailed Data ============
+  // ── Detailed Data ──
   async handleGetDetailedData(args: Record<string, unknown>) {
     return this.detailedData.handleGetDetailedData(args);
   }
 
-  // ============ Helper Methods for Camoufox ============
+  // ── Camoufox Helpers ──
   private async handleCamoufoxLaunch(args: Record<string, unknown>) {
     return handleCamoufoxLaunchFlow(
       {
@@ -492,7 +539,7 @@ export class BrowserToolHandlers {
           this.camoufoxPage = null;
         },
       },
-      args
+      args,
     );
   }
 
@@ -504,11 +551,11 @@ export class BrowserToolHandlers {
           this.consoleMonitor.setPlaywrightPage(page);
         },
       },
-      args
+      args,
     );
   }
 
-  // ============ Human Behavior Simulation ============
+  // ── Human Behavior ──
   async handleHumanMouse(args: Record<string, unknown>) {
     return handleHumanMouse(args, this.collector);
   }
@@ -521,15 +568,54 @@ export class BrowserToolHandlers {
     return handleHumanTyping(args, this.collector);
   }
 
-  // ============ CAPTCHA Solving ============
+  // ── CAPTCHA Solving ──
   async handleCaptchaVisionSolve(args: Record<string, unknown>) {
     return handleCaptchaVisionSolve(args, this.collector);
   }
 
-  async handleTurnstileSolve(args: Record<string, unknown>) {
-    return handleTurnstileSolve(args, this.collector);
+  async handleWidgetChallengeSolve(args: Record<string, unknown>) {
+    return handleWidgetChallengeSolve(args, this.collector);
+  }
+
+  async handleCaptchaSolverCapabilities() {
+    return handleCaptchaSolverCapabilities(this.collector);
+  }
+
+  // ── JSDOM (headless DOM, no browser) ──
+  async handleJsdomParse(args: Record<string, unknown>) {
+    return this.jsdomHandlers.handleJsdomParse(args);
+  }
+
+  async handleJsdomQuery(args: Record<string, unknown>) {
+    return this.jsdomHandlers.handleJsdomQuery(args);
+  }
+
+  async handleJsdomExecute(args: Record<string, unknown>) {
+    return this.jsdomHandlers.handleJsdomExecute(args);
+  }
+
+  async handleJsdomSerialize(args: Record<string, unknown>) {
+    return this.jsdomHandlers.handleJsdomSerialize(args);
+  }
+
+  async handleJsdomCookies(args: Record<string, unknown>) {
+    return this.jsdomHandlers.handleJsdomCookies(args);
   }
 }
 
-// Re-export handler classes for direct access if needed
-export { BrowserControlHandlers, CamoufoxBrowserHandlers, PageNavigationHandlers, PageInteractionHandlers, PageEvaluationHandlers, PageDataHandlers, DOMQueryHandlers, DOMStyleHandlers, DOMSearchHandlers, ConsoleHandlers, ScriptManagementHandlers, CaptchaHandlers, StealthInjectionHandlers, FrameworkStateHandlers, IndexedDBDumpHandlers, DetailedDataHandlers };
+// Re-export for direct access
+export {
+  BrowserControlHandlers,
+  CamoufoxBrowserHandlers,
+  PageNavigationHandlers,
+  PageInteractionHandlers,
+  PageEvaluationHandlers,
+  PageDataHandlers,
+  ConsoleHandlers,
+  ScriptManagementHandlers,
+  CaptchaHandlers,
+  StealthInjectionHandlers,
+  FrameworkStateHandlers,
+  IndexedDBDumpHandlers,
+  DetailedDataHandlers,
+};

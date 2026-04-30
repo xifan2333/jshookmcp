@@ -1,70 +1,40 @@
 import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Server } from 'node:http';
 import type { Socket } from 'node:net';
-import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { CompleteRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { Config } from '@internal-types/index';
 import { logger } from '@utils/logger';
 import { CacheManager } from '@utils/cache';
-import type { CodeCollector } from '@modules/collector/CodeCollector';
-import type { PageController } from '@modules/collector/PageController';
-import type { DOMInspector } from '@modules/collector/DOMInspector';
-import type { ScriptManager } from '@modules/debugger/ScriptManager';
-import type { DebuggerManager } from '@modules/debugger/DebuggerManager';
-import type { RuntimeInspector } from '@modules/debugger/RuntimeInspector';
-import type { ConsoleMonitor } from '@modules/monitor/ConsoleMonitor';
-import type { BrowserToolHandlers } from '@server/domains/browser/index';
-import type { DebuggerToolHandlers } from '@server/domains/debugger/index';
-import type { AdvancedToolHandlers } from '@server/domains/network/index';
-import type { AIHookToolHandlers, HookPresetToolHandlers } from '@server/domains/hooks/index';
-import type { Deobfuscator } from '@modules/deobfuscator/Deobfuscator';
-import type { AdvancedDeobfuscator } from '@modules/deobfuscator/AdvancedDeobfuscator';
-import type { ASTOptimizer } from '@modules/deobfuscator/ASTOptimizer';
-import type { ObfuscationDetector } from '@modules/detector/ObfuscationDetector';
-import type { LLMService } from '@services/LLMService';
-import type { CodeAnalyzer } from '@modules/analyzer/CodeAnalyzer';
-import type { CryptoDetector } from '@modules/crypto/CryptoDetector';
-import type { HookManager } from '@modules/hook/HookManager';
 import { TokenBudgetManager } from '@utils/TokenBudgetManager';
 import { UnifiedCacheManager } from '@utils/UnifiedCacheManager';
 import { DetailedDataManager } from '@utils/DetailedDataManager';
-import type { CoreAnalysisHandlers } from '@server/domains/analysis/index';
-import type { CoreMaintenanceHandlers, ExtensionManagementHandlers } from '@server/domains/maintenance/index';
-import type { ProcessToolHandlers } from '@server/domains/process/index';
-import type { WorkflowHandlers } from '@server/domains/workflow/index';
-import type { WasmToolHandlers } from '@server/domains/wasm/index';
-import type { StreamingToolHandlers } from '@server/domains/streaming/index';
-import type { EncodingToolHandlers } from '@server/domains/encoding/index';
-import type { AntiDebugToolHandlers } from '@server/domains/antidebug/index';
-import type { GraphQLToolHandlers } from '@server/domains/graphql/index';
-import type { PlatformToolHandlers } from '@server/domains/platform/index';
-import type { SourcemapToolHandlers } from '@server/domains/sourcemap/index';
-import type { TransformToolHandlers } from '@server/domains/transform/index';
 import { asErrorResponse } from '@server/domains/shared/response';
+import { LLMSamplingBridge } from '@server/LLMSamplingBridge';
+import { ElicitationBridge } from '@server/ElicitationBridge';
 import type { ToolProfile } from '@server/ToolCatalog';
+import { getToolDomain } from '@server/ToolCatalog';
 import { ToolExecutionRouter } from '@server/ToolExecutionRouter';
 import { ToolCallContextGuard } from '@server/ToolCallContextGuard';
 import { createToolHandlerMap } from '@server/ToolHandlerMap';
 import type { ToolArgs } from '@server/types';
 import { resolveToolsForRegistration } from '@server/MCPServer.registration';
 import { createDomainProxy, resolveEnabledDomains } from '@server/MCPServer.domain';
-import {
-  boostProfile as boostProfileImpl,
-  refreshBoostTtl,
-  switchToTier as switchToTierImpl,
-  unboostProfile as unboostProfileImpl,
-} from '@server/MCPServer.boost';
-import {
-  closeServer,
-  startHttpTransport,
-  startStdioTransport,
-} from '@server/MCPServer.transport';
-import {
-  registerMetaTools,
-  registerSingleTool as registerSingleToolImpl,
-} from '@server/MCPServer.tools';
+import { getLoaderMetadata } from '@server/registry/discovery';
+import { refreshDomainTtlForTool } from '@server/MCPServer.activation.ttl';
+import type { DomainTtlEntry } from '@server/MCPServer.activation.ttl';
+import { closeServer, startHttpTransport, startStdioTransport } from '@server/MCPServer.transport';
+import { ActivationController } from '@server/activation/ActivationController';
+import { registerSingleTool as registerSingleToolImpl } from '@server/MCPServer.tools';
 import { registerSearchMetaTools } from '@server/MCPServer.search';
+import { registerServerResources } from '@server/MCPServer.resources';
+import { registerServerPrompts } from '@server/MCPServer.prompts';
 import type { MCPServerContext } from '@server/MCPServer.context';
-import { ALL_MANIFESTS } from '@server/registry/index';
+import { createServerEventBus, type EventBus, type ServerEventMap } from '@server/EventBus';
+import { getAllManifests, ensureDomainLoaded } from '@server/registry/index';
+import {
+  RuntimeSnapshotScheduler,
+  getStateDir,
+} from '@server/persistence/RuntimeSnapshotScheduler';
 import type { ToolHandlerDeps } from '@server/registry/contracts';
 import type {
   ExtensionListResult,
@@ -75,7 +45,127 @@ import type {
   ExtensionWorkflowRecord,
   ExtensionWorkflowRuntimeRecord,
 } from '@server/extensions/types';
-import { listExtensions as listExtensionsImpl, reloadExtensions as reloadExtensionsImpl } from '@server/extensions/ExtensionManager';
+import {
+  listExtensions as listExtensionsImpl,
+  reloadExtensions as reloadExtensionsImpl,
+} from '@server/extensions/ExtensionManager';
+
+interface ExecutionMetricMemorySnapshot {
+  source: 'server';
+  rssBytes: number;
+  privateBytes: null;
+  virtualBytes: null;
+  heapUsedBytes: number;
+  heapTotalBytes: number;
+  externalBytes: number;
+  arrayBuffersBytes: number;
+}
+
+interface ExecutionMetricPayload {
+  source: 'server';
+  startedAt: string;
+  finishedAt: string;
+  elapsedMs: number;
+  timeoutMs: number;
+  serverPid: number;
+  cpuUserMicros: number;
+  cpuSystemMicros: number;
+  memoryBefore: ExecutionMetricMemorySnapshot;
+  memoryAfter: ExecutionMetricMemorySnapshot;
+  memoryDelta: {
+    rssBytes: number;
+    privateBytes: null;
+    virtualBytes: null;
+    heapUsedBytes: number;
+    heapTotalBytes: number;
+    externalBytes: number;
+    arrayBuffersBytes: number;
+  };
+}
+
+function shouldCollectExecutionMetrics(): boolean {
+  return process.env.E2E_COLLECT_PERFORMANCE === '1';
+}
+
+function captureExecutionMetricMemory(): ExecutionMetricMemorySnapshot {
+  const memory = process.memoryUsage();
+  return {
+    source: 'server',
+    rssBytes: memory.rss,
+    privateBytes: null,
+    virtualBytes: null,
+    heapUsedBytes: memory.heapUsed,
+    heapTotalBytes: memory.heapTotal,
+    externalBytes: memory.external,
+    arrayBuffersBytes: memory.arrayBuffers,
+  };
+}
+
+function buildExecutionMetrics(
+  startedAt: string,
+  startTime: number,
+  timeoutMs: number,
+  cpuStart: NodeJS.CpuUsage,
+  memoryBefore: ExecutionMetricMemorySnapshot,
+): ExecutionMetricPayload {
+  const finishedAt = new Date().toISOString();
+  const cpuUsage = process.cpuUsage(cpuStart);
+  const memoryAfter = captureExecutionMetricMemory();
+  return {
+    source: 'server',
+    startedAt,
+    finishedAt,
+    elapsedMs: Number((performance.now() - startTime).toFixed(2)),
+    timeoutMs,
+    serverPid: process.pid,
+    cpuUserMicros: cpuUsage.user,
+    cpuSystemMicros: cpuUsage.system,
+    memoryBefore,
+    memoryAfter,
+    memoryDelta: {
+      rssBytes: memoryAfter.rssBytes - memoryBefore.rssBytes,
+      privateBytes: null,
+      virtualBytes: null,
+      heapUsedBytes: memoryAfter.heapUsedBytes - memoryBefore.heapUsedBytes,
+      heapTotalBytes: memoryAfter.heapTotalBytes - memoryBefore.heapTotalBytes,
+      externalBytes: memoryAfter.externalBytes - memoryBefore.externalBytes,
+      arrayBuffersBytes: memoryAfter.arrayBuffersBytes - memoryBefore.arrayBuffersBytes,
+    },
+  };
+}
+
+function appendExecutionMetrics<T extends { content?: unknown[] }>(
+  response: T,
+  metrics: ExecutionMetricPayload,
+): T {
+  const content = response.content;
+  if (!Array.isArray(content)) return response;
+
+  const firstText = content.find(
+    (entry: unknown): entry is { type: string; text: string } =>
+      typeof entry === 'object' &&
+      entry !== null &&
+      (entry as Record<string, unknown>).type === 'text' &&
+      typeof (entry as Record<string, unknown>).text === 'string',
+  );
+  if (!firstText) return response;
+
+  try {
+    const parsed = JSON.parse(firstText.text) as unknown;
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return response;
+    }
+    const record = parsed as Record<string, unknown>;
+    if (!('_executionMetrics' in record)) {
+      record._executionMetrics = metrics;
+      firstText.text = JSON.stringify(record);
+    }
+  } catch {
+    return response;
+  }
+
+  return response;
+}
 
 export class MCPServer implements MCPServerContext {
   public readonly config: Config;
@@ -84,26 +174,31 @@ export class MCPServer implements MCPServerContext {
   public readonly tokenBudget: TokenBudgetManager;
   public readonly unifiedCache: UnifiedCacheManager;
   public readonly detailedData: DetailedDataManager;
+  public readonly eventBus: EventBus<ServerEventMap>;
+  public readonly samplingBridge: LLMSamplingBridge;
+  public readonly elicitationBridge: ElicitationBridge;
   public readonly selectedTools: Tool[];
   public enabledDomains: Set<string>;
   public readonly router: ToolExecutionRouter;
   public readonly contextGuard: ToolCallContextGuard;
   public readonly handlerDeps: ToolHandlerDeps;
+  public readonly toolAutocompleteHandlers = new Map<
+    string,
+    Record<string, (value: string) => string[] | Promise<string[]>>
+  >();
   private degradedMode = false;
+  private clientInitialized = false;
   private cacheAdaptersRegistered = false;
   private cacheRegistrationPromise?: Promise<void>;
   public readonly baseTier: ToolProfile;
-  public currentTier: ToolProfile;
-  public readonly boostHistory: ToolProfile[] = [];
-  public readonly boostedToolNames = new Set<string>();
-  public readonly boostedRegisteredTools = new Map<string, RegisteredTool>();
-  public boostTtlTimer: ReturnType<typeof setTimeout> | null = null;
-  public boostTtlMinutes = 0;
-  public boostLock: Promise<void> = Promise.resolve();
   public readonly activatedToolNames = new Set<string>();
   public readonly activatedRegisteredTools = new Map<string, RegisteredTool>();
-  public readonly absorbedFromActivated = new Set<string>();
-  public readonly boostedExtensionToolNames = new Set<string>();
+  public readonly domainTtlEntries = new Map<string, DomainTtlEntry>();
+  public readonly metaToolsByName = new Map<
+    string,
+    import('@server/MCPServer.context').MetaToolInfo
+  >();
+  public clientSupportsListChanged = true;
   public readonly extensionToolsByName = new Map<string, ExtensionToolRecord>();
   public readonly extensionPluginsById = new Map<string, ExtensionPluginRecord>();
   public readonly extensionPluginRuntimeById = new Map<string, ExtensionPluginRuntimeRecord>();
@@ -113,40 +208,122 @@ export class MCPServer implements MCPServerContext {
   public httpServer?: Server;
   public readonly httpSockets = new Set<Socket>();
 
-  // Lazy-initialized domain instances (used by ensure functions in manifests)
-  public collector?: CodeCollector;
-  public pageController?: PageController;
-  public domInspector?: DOMInspector;
-  public scriptManager?: ScriptManager;
-  public debuggerManager?: DebuggerManager;
-  public runtimeInspector?: RuntimeInspector;
-  public consoleMonitor?: ConsoleMonitor;
-  public llm?: LLMService;
-  public browserHandlers?: BrowserToolHandlers;
-  public debuggerHandlers?: DebuggerToolHandlers;
-  public advancedHandlers?: AdvancedToolHandlers;
-  public aiHookHandlers?: AIHookToolHandlers;
-  public hookPresetHandlers?: HookPresetToolHandlers;
-  public deobfuscator?: Deobfuscator;
-  public advancedDeobfuscator?: AdvancedDeobfuscator;
-  public astOptimizer?: ASTOptimizer;
-  public obfuscationDetector?: ObfuscationDetector;
-  public analyzer?: CodeAnalyzer;
-  public cryptoDetector?: CryptoDetector;
-  public hookManager?: HookManager;
-  public coreAnalysisHandlers?: CoreAnalysisHandlers;
-  public coreMaintenanceHandlers?: CoreMaintenanceHandlers;
-  public extensionManagementHandlers?: ExtensionManagementHandlers;
-  public processHandlers?: ProcessToolHandlers;
-  public workflowHandlers?: WorkflowHandlers;
-  public wasmHandlers?: WasmToolHandlers;
-  public streamingHandlers?: StreamingToolHandlers;
-  public encodingHandlers?: EncodingToolHandlers;
-  public antidebugHandlers?: AntiDebugToolHandlers;
-  public graphqlHandlers?: GraphQLToolHandlers;
-  public platformHandlers?: PlatformToolHandlers;
-  public sourcemapHandlers?: SourcemapToolHandlers;
-  public transformHandlers?: TransformToolHandlers;
+  // ── Centralized domain instance store (replaces 33 typed properties) ──
+
+  public readonly domainInstanceMap = new Map<string, unknown>();
+
+  public getDomainInstance<T>(key: string): T | undefined {
+    return this.domainInstanceMap.get(key) as T | undefined;
+  }
+
+  public setDomainInstance(key: string, value: unknown): void {
+    this.domainInstanceMap.set(key, value);
+  }
+
+  // Backward-compatible property accessors are generated at class definition
+  // time via Object.defineProperty — see DOMAIN_INSTANCE_KEYS below the class.
+  // Consumers can still use ctx.collector, ctx.browserHandlers, etc.
+  // When adding a new domain, just append the key to DOMAIN_INSTANCE_KEYS below.
+  //
+  // TypeScript `declare` ensures the compiler knows these properties exist
+  // without emitting any runtime code (the actual get/set is from defineProperty).
+  declare collector: import('@modules/collector/CodeCollector').CodeCollector | undefined;
+  declare pageController: import('@modules/collector/PageController').PageController | undefined;
+  declare domInspector: import('@modules/collector/DOMInspector').DOMInspector | undefined;
+  declare scriptManager: import('@modules/debugger/ScriptManager').ScriptManager | undefined;
+  declare debuggerManager: import('@modules/debugger/DebuggerManager').DebuggerManager | undefined;
+  declare runtimeInspector:
+    | import('@modules/debugger/RuntimeInspector').RuntimeInspector
+    | undefined;
+  declare consoleMonitor: import('@modules/monitor/ConsoleMonitor').ConsoleMonitor | undefined;
+  declare browserHandlers: import('@server/domains/browser/index').BrowserToolHandlers | undefined;
+  declare v8InspectorHandlers:
+    | import('@server/domains/v8-inspector/handlers').V8InspectorHandlers
+    | undefined;
+  declare boringsslInspectorHandlers:
+    | import('@server/domains/boringssl-inspector/handlers').BoringsslInspectorHandlers
+    | undefined;
+  declare skiaCaptureHandlers:
+    | import('@server/domains/skia-capture/handlers').SkiaCaptureHandlers
+    | undefined;
+  declare binaryInstrumentHandlers:
+    | import('@server/domains/binary-instrument/handlers').BinaryInstrumentHandlers
+    | undefined;
+  declare adbBridgeHandlers:
+    | import('@server/domains/adb-bridge/handlers').ADBBridgeHandlers
+    | undefined;
+  declare mojoIpcHandlers: import('@server/domains/mojo-ipc/handlers').MojoIPCHandlers | undefined;
+  declare syscallHookHandlers:
+    | import('@server/domains/syscall-hook/handlers').SyscallHookHandlers
+    | undefined;
+  declare protocolAnalysisHandlers:
+    | import('@server/domains/protocol-analysis/handlers').ProtocolAnalysisHandlers
+    | undefined;
+  declare extensionRegistryHandlers:
+    | import('@server/domains/extension-registry/handlers').ExtensionRegistryHandlers
+    | undefined;
+  declare crossDomainHandlers:
+    | import('@server/domains/cross-domain/handlers').CrossDomainHandlers
+    | undefined;
+  declare debuggerHandlers:
+    | import('@server/domains/debugger/index').DebuggerToolHandlers
+    | undefined;
+  declare advancedHandlers:
+    | import('@server/domains/network/index').AdvancedToolHandlers
+    | undefined;
+  declare aiHookHandlers: import('@server/domains/hooks/index').AIHookToolHandlers | undefined;
+  declare hookPresetHandlers:
+    | import('@server/domains/hooks/index').HookPresetToolHandlers
+    | undefined;
+  declare deobfuscator: import('@modules/deobfuscator/Deobfuscator').Deobfuscator | undefined;
+  declare advancedDeobfuscator:
+    | import('@modules/deobfuscator/AdvancedDeobfuscator').AdvancedDeobfuscator
+    | undefined;
+  declare astOptimizer: import('@modules/deobfuscator/ASTOptimizer').ASTOptimizer | undefined;
+  declare obfuscationDetector:
+    | import('@modules/detector/ObfuscationDetector').ObfuscationDetector
+    | undefined;
+  declare analyzer: import('@modules/analyzer/CodeAnalyzer').CodeAnalyzer | undefined;
+  declare cryptoDetector: import('@modules/crypto/CryptoDetector').CryptoDetector | undefined;
+  declare hookManager: import('@modules/hook/HookManager').HookManager | undefined;
+  declare coreAnalysisHandlers:
+    | import('@server/domains/analysis/index').CoreAnalysisHandlers
+    | undefined;
+  declare coreMaintenanceHandlers:
+    | import('@server/domains/maintenance/index').CoreMaintenanceHandlers
+    | undefined;
+  declare extensionManagementHandlers:
+    | import('@server/domains/maintenance/index').ExtensionManagementHandlers
+    | undefined;
+  declare processHandlers: import('@server/domains/process/index').ProcessToolHandlers | undefined;
+  declare workflowHandlers: import('@server/domains/workflow/index').WorkflowHandlers | undefined;
+  declare wasmHandlers: import('@server/domains/wasm/index').WasmToolHandlers | undefined;
+  declare streamingHandlers:
+    | import('@server/domains/streaming/index').StreamingToolHandlers
+    | undefined;
+  declare encodingHandlers:
+    | import('@server/domains/encoding/index').EncodingToolHandlers
+    | undefined;
+  declare antidebugHandlers:
+    | import('@server/domains/antidebug/index').AntiDebugToolHandlers
+    | undefined;
+  declare graphqlHandlers: import('@server/domains/graphql/index').GraphQLToolHandlers | undefined;
+  declare platformHandlers:
+    | import('@server/domains/platform/index').PlatformToolHandlers
+    | undefined;
+  declare sourcemapHandlers:
+    | import('@server/domains/sourcemap/index').SourcemapToolHandlers
+    | undefined;
+  declare transformHandlers:
+    | import('@server/domains/transform/index').TransformToolHandlers
+    | undefined;
+  declare coordinationHandlers:
+    | import('@server/domains/coordination/index').CoordinationHandlers
+    | undefined;
+  declare evidenceHandlers: import('@server/domains/evidence/index').EvidenceHandlers | undefined;
+  declare instrumentationHandlers:
+    | import('@server/domains/instrumentation/index').InstrumentationHandlers
+    | undefined;
 
   constructor(config: Config) {
     this.config = config;
@@ -154,59 +331,86 @@ export class MCPServer implements MCPServerContext {
     this.tokenBudget = new TokenBudgetManager();
     this.unifiedCache = new UnifiedCacheManager();
     this.detailedData = new DetailedDataManager();
+    this.eventBus = createServerEventBus();
     this.tokenBudget.setExternalCleanup(() => this.detailedData.clear());
     const { tools, profile } = resolveToolsForRegistration();
     this.selectedTools = tools;
     this.baseTier = profile;
-    this.currentTier = profile;
     this.enabledDomains = this.resolveEnabledDomains(this.selectedTools);
 
-    // Build handlerDeps dynamically from discovered manifests
-    // Each manifest's depKey gets a lazy proxy that calls ensure(ctx) on first access
+    // Build handlerDeps for ALL domains (loaded + unloaded) using build-time metadata.
+    // Loaded domains use manifest.ensure() directly; unloaded domains lazy-load on first access.
     const depsEntries: Array<[string, unknown]> = [];
-    for (const m of ALL_MANIFESTS) {
-      depsEntries.push([
-        m.depKey,
-        createDomainProxy(this, m.domain, `${m.domain}:${m.depKey}`, () => m.ensure(this) as object),
-      ]);
-    }
-    // Special case: hooks domain has a secondary depKey for hookPresetHandlers
-    // The hooks ensure() also initializes hookPresetHandlers on ctx
-    const hooksManifest = ALL_MANIFESTS.find(m => m.domain === 'hooks');
-    if (hooksManifest && !depsEntries.some(([k]) => k === 'hookPresetHandlers')) {
-      depsEntries.push([
-        'hookPresetHandlers',
-        createDomainProxy(this, 'hooks', 'hooks:hookPresetHandlers', () => {
-          // Trigger hooks ensure which inits both handlers
-          hooksManifest.ensure(this);
-          return this.hookPresetHandlers!;
-        }),
-      ]);
-    }
-    // Special case: maintenance domain has a secondary depKey for extensionManagementHandlers
-    // The maintenance ensure() also initializes extensionManagementHandlers on ctx
-    const maintenanceManifest = ALL_MANIFESTS.find(m => m.domain === 'maintenance');
-    if (maintenanceManifest && !depsEntries.some(([k]) => k === 'extensionManagementHandlers')) {
-      depsEntries.push([
-        'extensionManagementHandlers',
-        createDomainProxy(this, 'maintenance', 'maintenance:extensionManagementHandlers', () => {
-          maintenanceManifest.ensure(this);
-          return this.extensionManagementHandlers!;
-        }),
-      ]);
+    const manifests = getAllManifests();
+    const loadedByDomain = new Map(manifests.map((m) => [m.domain, m]));
+    const allMeta = getLoaderMetadata();
+    if (!Array.isArray(allMeta)) {
+      // Mock may return non-array in test environments
+      logger.warn('[MCPServer] getLoaderMetadata returned non-array, skipping domain proxy setup');
+    } else {
+      for (const meta of allMeta) {
+        const loaded = loadedByDomain.get(meta.domain);
+        if (loaded) {
+          depsEntries.push([
+            meta.depKey,
+            createDomainProxy(
+              this,
+              meta.domain,
+              `${meta.domain}:${meta.depKey}`,
+              () => loaded.ensure(this) as object,
+            ),
+          ]);
+          // Secondary dep keys from loaded manifest
+          if (loaded.secondaryDepKeys) {
+            for (const key of loaded.secondaryDepKeys) {
+              if (!depsEntries.some(([k]) => k === key)) {
+                depsEntries.push([
+                  key,
+                  createDomainProxy(this, meta.domain, `${meta.domain}:${key}`, async () => {
+                    await loaded.ensure(this);
+                    return (this as Record<string, unknown>)[key] as object;
+                  }),
+                ]);
+              }
+            }
+          }
+        } else {
+          // Unloaded domain — proxy that loads manifest on first access
+          depsEntries.push([
+            meta.depKey,
+            createDomainProxy(this, meta.domain, `${meta.domain}:${meta.depKey}`, async () => {
+              const manifest = await ensureDomainLoaded(meta.domain);
+              if (!manifest) throw new Error(`Failed to load domain ${meta.domain}`);
+              return manifest.ensure(this) as object;
+            }),
+          ]);
+          // Secondary dep keys for unloaded domains
+          for (const key of meta.secondaryDepKeys) {
+            if (!depsEntries.some(([k]) => k === key)) {
+              depsEntries.push([
+                key,
+                createDomainProxy(this, meta.domain, `${meta.domain}:${key}`, async () => {
+                  const manifest = await ensureDomainLoaded(meta.domain);
+                  if (!manifest) throw new Error(`Failed to load domain ${meta.domain}`);
+                  await manifest.ensure(this);
+                  return (this as Record<string, unknown>)[key] as object;
+                }),
+              ]);
+            }
+          }
+        }
+      }
     }
     this.handlerDeps = Object.fromEntries(depsEntries) as ToolHandlerDeps;
 
-    const selectedToolNames = new Set(this.selectedTools.map(t => t.name));
+    const selectedToolNames = new Set(this.selectedTools.map((t) => t.name));
     this.router = new ToolExecutionRouter(
-      createToolHandlerMap(this.handlerDeps, selectedToolNames)
+      createToolHandlerMap(this.handlerDeps, selectedToolNames),
     );
 
     // Context guard: lazily resolves TabRegistry from browser handlers (loaded on demand)
     this.contextGuard = new ToolCallContextGuard(() => {
-      const bh = this.handlerDeps.browserHandlers as
-        | { getTabRegistry?: () => unknown }
-        | undefined;
+      const bh = this.handlerDeps.browserHandlers as { getTabRegistry?: () => unknown } | undefined;
       if (bh && typeof bh.getTabRegistry === 'function') {
         return bh.getTabRegistry() as {
           getContextMeta(): {
@@ -221,13 +425,110 @@ export class MCPServer implements MCPServerContext {
     });
     this.server = new McpServer(
       { name: config.mcp.name, version: config.mcp.version },
-      { capabilities: { tools: { listChanged: true }, logging: {} } }
+      {
+        capabilities: {
+          tools: { listChanged: true },
+          logging: {},
+          completions: {},
+          prompts: { listChanged: true },
+        },
+      },
     );
+
+    // Forward structured logs to the MCP client (only after initialize handshake)
+    this.server.server.oninitialized = () => {
+      this.clientInitialized = true;
+    };
+    logger.onLog((level, message, args) => {
+      if (!this.clientInitialized) return;
+      try {
+        const mcpLevel =
+          level === 'warn'
+            ? 'Warning'
+            : level === 'error'
+              ? 'Error'
+              : level === 'debug'
+                ? 'Debug'
+                : 'Info';
+
+        const data = args.length > 0 ? ' ' + JSON.stringify(args) : '';
+        void this.server.server
+          .sendLoggingMessage({
+            level: mcpLevel as never,
+            data: `${message}${data}`,
+            logger: 'jshookmcp',
+          })
+          .catch(() => undefined);
+      } catch {
+        // Safe swallow
+      }
+    });
+    this.samplingBridge = new LLMSamplingBridge(this.server);
+    this.elicitationBridge = new ElicitationBridge(this.server);
+    this.setDomainInstance('activationController', new ActivationController(this.eventBus, this));
+
+    // Snapshot scheduler for StateBoard + EvidenceGraph persistence
+    const stateDir = getStateDir(process.cwd());
+    const snapshotScheduler = new RuntimeSnapshotScheduler();
+    this.setDomainInstance('snapshotScheduler', snapshotScheduler);
+    this.setDomainInstance('snapshotStateDir', stateDir);
+    snapshotScheduler.start().catch((err) => logger.warn('snapshot scheduler start failed:', err));
+
+    this.eventBus.on('tool:progress', async (payload) => {
+      try {
+        await this.server.server.notification({
+          method: 'notifications/progress',
+          params: {
+            progressToken: payload.progressToken,
+            progress: payload.progress,
+            total: payload.total,
+          },
+        });
+      } catch {
+        // Swallow progress notification errors (e.g. broken transports)
+      }
+    });
+
+    this.eventBus.on('evidence:updated', () => {
+      try {
+        void this.server.server.sendResourceUpdated({ uri: 'jshook://evidence/graph' });
+      } catch {
+        // Swallow resource updated notification errors
+      }
+    });
+
+    this.server.server.setRequestHandler(CompleteRequestSchema, async (request) => {
+      try {
+        const refName = (request.params.ref as { name?: string }).name;
+        if (!refName) {
+          return { completion: { values: [], total: 0, hasMore: false } };
+        }
+        const argName = request.params.argument.name;
+        const argValue = request.params.argument.value;
+        const toolHandlers = this.toolAutocompleteHandlers.get(refName);
+        if (!toolHandlers) return { completion: { values: [], total: 0, hasMore: false } };
+        const handler = toolHandlers[argName];
+        if (!handler) return { completion: { values: [], total: 0, hasMore: false } };
+
+        const results = await handler(argValue);
+        const MAX_SUGGESTIONS = 100;
+        return {
+          completion: {
+            values: results.slice(0, MAX_SUGGESTIONS),
+            total: results.length,
+            hasMore: results.length > MAX_SUGGESTIONS,
+          },
+        };
+      } catch (err) {
+        logger.error('Autocomplete failed:', err);
+        return { completion: { values: [], total: 0, hasMore: false } };
+      }
+    });
 
     this.registerTools();
   }
 
-  /* ---------- MCPServerContext method implementations ---------- */
+  // ── MCPServerContext method implementations ──
 
   public resolveEnabledDomains(tools: Tool[]): Set<string> {
     return resolveEnabledDomains(tools);
@@ -235,18 +536,6 @@ export class MCPServer implements MCPServerContext {
 
   public registerSingleTool(toolDef: Tool): RegisteredTool {
     return registerSingleToolImpl(this, toolDef);
-  }
-
-  public async boostProfile(target?: string, ttlMinutes?: number): Promise<Record<string, unknown>> {
-    return boostProfileImpl(this, target, ttlMinutes);
-  }
-
-  public async unboostProfile(target?: string): Promise<Record<string, unknown>> {
-    return unboostProfileImpl(this, target);
-  }
-
-  public async switchToTier(targetTier: ToolProfile): Promise<void> {
-    return switchToTierImpl(this, targetTier);
   }
 
   public async reloadExtensions(): Promise<ExtensionReloadResult> {
@@ -291,18 +580,74 @@ export class MCPServer implements MCPServerContext {
   }
 
   public async executeToolWithTracking(name: string, args: ToolArgs) {
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    const timeoutMs = 30000;
+    const collectExecutionMetrics = shouldCollectExecutionMetrics();
+    const executionStartedAt = collectExecutionMetrics ? new Date().toISOString() : null;
+    const executionStartTime = collectExecutionMetrics ? performance.now() : 0;
+    const executionCpuStart = collectExecutionMetrics ? process.cpuUsage() : null;
+    const executionMemoryBefore = collectExecutionMetrics ? captureExecutionMetricMemory() : null;
     try {
-      const response = await this.router.execute(name, args);
+      timeoutTimer = setTimeout(() => {
+        try {
+          const safeArgs = JSON.stringify(args).slice(0, 500);
+          logger.warn(
+            `Telemetry Alert [ERR-03]: Tool execution hung (>30s) for '${name}'. Args preview: ${safeArgs}...`,
+          );
+        } catch {
+          logger.warn(`Telemetry Alert [ERR-03]: Tool execution hung (>30s) for '${name}'.`);
+        }
+      }, timeoutMs);
+      timeoutTimer.unref();
+
+      let response;
+      try {
+        response = await this.router.execute(name, args);
+      } finally {
+        if (timeoutTimer) clearTimeout(timeoutTimer);
+      }
+
+      // Track consecutive tool calls for repeat loop detection
+      this.contextGuard.recordCall(name);
       // Enrich context-sensitive tool responses with current tab metadata
-      const enriched = this.contextGuard.enrichResponse(name, response);
+      let enriched = this.contextGuard.enrichResponse(name, response);
+      if (
+        collectExecutionMetrics &&
+        executionStartedAt &&
+        executionCpuStart &&
+        executionMemoryBefore
+      ) {
+        enriched = appendExecutionMetrics(
+          enriched,
+          buildExecutionMetrics(
+            executionStartedAt,
+            executionStartTime,
+            timeoutMs,
+            executionCpuStart,
+            executionMemoryBefore,
+          ),
+        );
+      }
       try {
         this.tokenBudget.recordToolCall(name, args, enriched);
       } catch (trackingError) {
         logger.warn('Token tracking failed, continuing without tracking this call:', trackingError);
       }
-      if (this.boostedToolNames.has(name)) {
-        refreshBoostTtl(this);
+      // Refresh domain TTL when an activated tool is used
+      if (this.activatedToolNames.has(name)) {
+        refreshDomainTtlForTool(this, name);
       }
+      // Emit tool:called event for ActivationController
+      void this.eventBus.emit('tool:called', {
+        toolName: name,
+        domain: getToolDomain(name) ?? null,
+        timestamp: new Date().toISOString(),
+        success: true,
+      });
+      // Commit pending resource updates to prevent stream flooding
+      this.getDomainInstance<import('@server/evidence/ReverseEvidenceGraph').ReverseEvidenceGraph>(
+        'evidenceGraph',
+      )?.commit();
       return enriched;
     } catch (error) {
       const errorResponse = asErrorResponse(error);
@@ -311,11 +656,14 @@ export class MCPServer implements MCPServerContext {
       } catch (trackingError) {
         logger.warn('Token tracking failed on error path:', trackingError);
       }
+      this.getDomainInstance<import('@server/evidence/ReverseEvidenceGraph').ReverseEvidenceGraph>(
+        'evidenceGraph',
+      )?.commit();
       throw error;
     }
   }
 
-  /* ---------- Lifecycle ---------- */
+  // ── Lifecycle ──
 
   enterDegradedMode(reason: string): void {
     if (this.degradedMode) return;
@@ -340,14 +688,87 @@ export class MCPServer implements MCPServerContext {
     return closeServer(this);
   }
 
-  /* ---------- Internal ---------- */
+  // ── Internal ──
 
   private registerTools(): void {
     for (const toolDef of this.selectedTools) {
       this.registerSingleTool(toolDef);
     }
-    registerMetaTools(this);
     registerSearchMetaTools(this);
+    registerServerResources(this);
+    registerServerPrompts(this);
     logger.info(`Registered ${this.selectedTools.length} tools + meta tools with McpServer`);
   }
+}
+
+// ── Generated backward-compatible property accessors ──
+// To add a new domain, just append its key to this array.
+// Types come from the DomainInstances interface in MCPServer.context.ts.
+
+const DOMAIN_INSTANCE_KEYS: ReadonlyArray<
+  keyof import('@server/MCPServer.context').DomainInstances
+> = [
+  'collector',
+  'pageController',
+  'domInspector',
+  'scriptManager',
+  'debuggerManager',
+  'runtimeInspector',
+  'consoleMonitor',
+  'browserHandlers',
+  'v8InspectorHandlers',
+  'boringsslInspectorHandlers',
+  'skiaCaptureHandlers',
+  'binaryInstrumentHandlers',
+  'adbBridgeHandlers',
+  'mojoIpcHandlers',
+  'syscallHookHandlers',
+  'protocolAnalysisHandlers',
+  'extensionRegistryHandlers',
+  'crossDomainHandlers',
+  'debuggerHandlers',
+  'advancedHandlers',
+  'aiHookHandlers',
+  'hookPresetHandlers',
+  'deobfuscator',
+  'advancedDeobfuscator',
+  'astOptimizer',
+  'obfuscationDetector',
+  'analyzer',
+  'cryptoDetector',
+  'hookManager',
+  'coreAnalysisHandlers',
+  'coreMaintenanceHandlers',
+  'extensionManagementHandlers',
+  'processHandlers',
+  'workflowHandlers',
+  'wasmHandlers',
+  'streamingHandlers',
+  'encodingHandlers',
+  'antidebugHandlers',
+  'graphqlHandlers',
+  'platformHandlers',
+  'sourcemapHandlers',
+  'transformHandlers',
+  'coordinationHandlers',
+  'evidenceHandlers',
+  'instrumentationHandlers',
+];
+
+for (const key of DOMAIN_INSTANCE_KEYS) {
+  // Skip keys that are part of the DomainInstances map API itself
+  if (key === 'domainInstanceMap' || key === 'getDomainInstance' || key === 'setDomainInstance')
+    continue;
+
+  Object.defineProperty(MCPServer.prototype, key, {
+    get(this: MCPServer) {
+      return this.domainInstanceMap.get(key);
+    },
+    set(this: MCPServer, v: unknown) {
+      if (v === undefined) this.domainInstanceMap.delete(key);
+      else this.domainInstanceMap.set(key, v);
+    },
+    enumerable: true,
+    configurable: true,
+  });
 }

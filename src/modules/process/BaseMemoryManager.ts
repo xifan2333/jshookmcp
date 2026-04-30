@@ -15,65 +15,54 @@ import type {
 export abstract class BaseMemoryManager {
   abstract readonly platform: string;
 
-  /**
-   * Read memory from a process
-   */
   abstract readMemory(pid: number, address: number, size: number): Promise<MemoryReadResult>;
 
-  /**
-   * Write memory to a process
-   */
   abstract writeMemory(pid: number, address: number, data: Buffer): Promise<MemoryWriteResult>;
 
-  /**
-   * Scan memory for a pattern
-   */
-  abstract scanMemory(pid: number, pattern: string, patternType: PatternType): Promise<MemoryScanResult>;
+  abstract scanMemory(
+    pid: number,
+    pattern: string,
+    patternType: PatternType,
+    suspendTarget?: boolean,
+  ): Promise<MemoryScanResult>;
 
-  /**
-   * Check memory protection at specific address
-   */
   abstract checkMemoryProtection(pid: number, address: number): Promise<MemoryProtectionInfo>;
 
-  /**
-   * Enumerate memory regions
-   */
-  abstract enumerateRegions(pid: number): Promise<{ success: boolean; regions?: ModuleInfo[]; error?: string }>;
+  abstract enumerateRegions(
+    pid: number,
+  ): Promise<{ success: boolean; regions?: ModuleInfo[]; error?: string }>;
 
-  /**
-   * Enumerate loaded modules
-   */
-  abstract enumerateModules(pid: number): Promise<{ success: boolean; modules?: ModuleInfo[]; error?: string }>;
+  abstract enumerateModules(
+    pid: number,
+  ): Promise<{ success: boolean; modules?: ModuleInfo[]; error?: string }>;
 
-  /**
-   * Dump memory region to file
-   */
-  abstract dumpMemoryRegion(pid: number, address: number, size: number, outputPath: string): Promise<{ success: boolean; error?: string }>;
+  abstract dumpMemoryRegion(
+    pid: number,
+    address: number,
+    size: number,
+    outputPath: string,
+  ): Promise<{ success: boolean; error?: string }>;
 
-  /**
-   * Inject DLL into target process
-   */
-  abstract injectDll(pid: number, dllPath: string): Promise<{ success: boolean; remoteThreadId?: number; error?: string }>;
+  abstract injectDll(
+    pid: number,
+    dllPath: string,
+  ): Promise<{ success: boolean; remoteThreadId?: number; error?: string }>;
 
-  /**
-   * Inject shellcode into target process
-   */
-  abstract injectShellcode(pid: number, shellcode: Buffer): Promise<{ success: boolean; remoteThreadId?: number; error?: string }>;
+  abstract injectShellcode(
+    pid: number,
+    shellcode: Buffer,
+  ): Promise<{ success: boolean; remoteThreadId?: number; error?: string }>;
 
-  /**
-   * Check for debugger attachment
-   */
-  abstract checkDebugPort(pid: number): Promise<{ success: boolean; isDebugged?: boolean; error?: string }>;
+  abstract checkDebugPort(
+    pid: number,
+  ): Promise<{ success: boolean; isDebugged?: boolean; error?: string }>;
 
-  /**
-   * Check if memory operations are available
-   */
   abstract checkAvailability(): Promise<{ available: boolean; reason?: string }>;
 
-  /**
-   * Convert pattern to bytes based on type
-   */
-  protected convertPatternToBytes(pattern: string, patternType: PatternType): { bytes: number[]; mask: number[] } {
+  protected convertPatternToBytes(
+    pattern: string,
+    patternType: PatternType,
+  ): { bytes: number[]; mask: number[] } {
     const bytes: number[] = [];
     const mask: number[] = [];
 

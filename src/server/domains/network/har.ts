@@ -3,6 +3,8 @@
  * Ref: http://www.softwareishard.com/blog/har-12-spec/
  */
 
+import { NETWORK_HAR_BODY_CONCURRENCY } from '@src/constants';
+
 export interface HarEntry {
   startedDateTime: string;
   time: number;
@@ -46,7 +48,9 @@ export interface Har {
   };
 }
 
-function headersToHar(headers: Record<string, string> = {}): Array<{ name: string; value: string }> {
+function headersToHar(
+  headers: Record<string, string> = {},
+): Array<{ name: string; value: string }> {
   return Object.entries(headers).map(([name, value]) => ({ name, value }));
 }
 
@@ -94,13 +98,19 @@ export interface BuildHarParams {
 }
 
 export async function buildHar(params: BuildHarParams): Promise<Har> {
-  const { requests, getResponse, getResponseBody, includeBodies, creatorVersion = 'unknown' } = params;
+  const {
+    requests,
+    getResponse,
+    getResponseBody,
+    includeBodies,
+    creatorVersion = 'unknown',
+  } = params;
   const entries: HarEntry[] = [];
 
   // Parallel body fetching with concurrency limit to avoid overwhelming CDP
   const bodyResults = new Map<string, { text?: string; _bodyUnavailable?: boolean }>();
   if (includeBodies) {
-    const BODY_CONCURRENCY = 8;
+    const BODY_CONCURRENCY = NETWORK_HAR_BODY_CONCURRENCY;
     for (let i = 0; i < requests.length; i += BODY_CONCURRENCY) {
       const batch = requests.slice(i, i + BODY_CONCURRENCY);
       const settled = await Promise.allSettled(
@@ -114,12 +124,16 @@ export async function buildHar(params: BuildHarParams): Promise<Har> {
           } catch {
             return { requestId: req.requestId, _bodyUnavailable: true as const };
           }
-        })
+        }),
       );
       for (const result of settled) {
         if (result.status === 'fulfilled') {
           const val = result.value;
-          bodyResults.set(val.requestId, '_bodyUnavailable' in val ? { _bodyUnavailable: true } : { text: val.text });
+          bodyResults.set(
+            val.requestId,
+
+            '_bodyUnavailable' in val ? { _bodyUnavailable: true } : { text: val.text },
+          );
         }
       }
     }
@@ -127,7 +141,9 @@ export async function buildHar(params: BuildHarParams): Promise<Har> {
 
   for (const req of requests) {
     const res = getResponse(req.requestId);
-    const startedDateTime = req.timestamp ? new Date(req.timestamp * 1000).toISOString() : new Date().toISOString();
+    const startedDateTime = req.timestamp
+      ? new Date(req.timestamp * 1000).toISOString()
+      : new Date().toISOString();
     const bodyContent = includeBodies
       ? (bodyResults.get(req.requestId) ?? { _bodyUnavailable: true })
       : {};

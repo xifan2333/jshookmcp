@@ -1,7 +1,7 @@
-import { resolve } from 'node:path';
+import { resolve, sep } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const ROOT = resolve('virtual-project-root');
+const ROOT = `${resolve('virtual-project-root')}${sep}`;
 
 vi.mock('node:fs/promises', () => ({
   mkdir: vi.fn(async () => undefined),
@@ -66,7 +66,7 @@ describe('artifacts utils', () => {
         toolName: 'worker',
         ext: 'txt',
         customDir: '../escape',
-      })
+      }),
     ).rejects.toThrow('Path traversal blocked');
   });
 
@@ -81,7 +81,7 @@ describe('artifacts utils', () => {
     const filename = result.displayPath.split('/').pop() ?? '';
     const baseWithoutExt = filename.replace(/\.bin$/, '');
     const [toolPart] = baseWithoutExt.split('-');
-    expect(toolPart.length).toBeLessThanOrEqual(60);
+    expect(toolPart!.length).toBeLessThanOrEqual(60);
     expect(filename).not.toContain('*');
     expect(filename).toContain('target');
   });

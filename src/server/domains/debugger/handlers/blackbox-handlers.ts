@@ -1,5 +1,6 @@
 import type { DebuggerManager } from '@server/domains/shared/modules';
 import type { BlackboxManager } from '@server/domains/shared/modules';
+import { argString } from '@server/domains/shared/parse-args';
 
 interface BlackboxHandlersDeps {
   debuggerManager: DebuggerManager;
@@ -10,9 +11,11 @@ interface AdvancedFeatureCapable {
 }
 
 function hasEnsureAdvancedFeatures(
-  manager: DebuggerManager
+  manager: DebuggerManager,
 ): manager is DebuggerManager & AdvancedFeatureCapable {
-  return typeof (manager as { ensureAdvancedFeatures?: unknown }).ensureAdvancedFeatures === 'function';
+  return (
+    typeof (manager as { ensureAdvancedFeatures?: unknown }).ensureAdvancedFeatures === 'function'
+  );
 }
 
 function getErrorMessage(error: unknown): string {
@@ -41,7 +44,7 @@ export class BlackboxHandlers {
 
   async handleBlackboxAdd(args: Record<string, unknown>) {
     try {
-      const urlPattern = args.urlPattern as string;
+      const urlPattern = argString(args, 'urlPattern', '');
       const blackboxManager = await this.getBlackboxManager();
       await blackboxManager.blackboxByPattern(urlPattern);
 
@@ -56,7 +59,7 @@ export class BlackboxHandlers {
                 urlPattern,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -73,7 +76,7 @@ export class BlackboxHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -96,7 +99,7 @@ export class BlackboxHandlers {
                 message: 'Blackboxed common library patterns',
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -113,7 +116,7 @@ export class BlackboxHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -137,7 +140,7 @@ export class BlackboxHandlers {
                 patterns,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -154,7 +157,7 @@ export class BlackboxHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],

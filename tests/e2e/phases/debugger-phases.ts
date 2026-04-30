@@ -1,24 +1,40 @@
 import type { Phase } from '@tests/e2e/helpers/types';
 
 export const debuggerPhases: Phase[] = [
-  { name: 'Debugger Enable', setup: ['debugger_enable'], tools: [] },
+  { name: 'Debugger Enable', setup: [], tools: ['debugger_lifecycle'] },
   {
     name: 'Scripts & Source',
     setup: [],
-    tools: ['get_all_scripts', 'get_script_source', 'get_detailed_data', 'collect_code', 'search_in_scripts'],
+    tools: [
+      'get_all_scripts',
+      'get_script_source',
+      'get_detailed_data',
+      'collect_code',
+      'search_in_scripts',
+      'extract_function_tree',
+    ],
   },
   {
     name: 'Breakpoints',
     setup: [],
-    tools: ['breakpoint_set_on_exception', 'breakpoint_set', 'breakpoint_list', 'breakpoint_remove'],
+    tools: [
+      'breakpoint_set_on_exception',
+      'breakpoint_set',
+      'breakpoint_list',
+      'breakpoint_remove',
+    ],
   },
   {
     name: 'XHR & Event Breakpoints',
     setup: [],
     tools: [
-      'xhr_breakpoint_set', 'xhr_breakpoint_list', 'xhr_breakpoint_remove',
-      'event_breakpoint_set', 'event_breakpoint_set_category',
-      'event_breakpoint_list', 'event_breakpoint_remove',
+      'xhr_breakpoint_set',
+      'xhr_breakpoint_list',
+      'xhr_breakpoint_remove',
+      'event_breakpoint_set',
+      'event_breakpoint_set_category',
+      'event_breakpoint_list',
+      'event_breakpoint_remove',
     ],
   },
   {
@@ -29,18 +45,36 @@ export const debuggerPhases: Phase[] = [
   { name: 'Blackbox', setup: [], tools: ['blackbox_add', 'blackbox_add_common', 'blackbox_list'] },
   {
     name: 'Debugger Execution (pause/eval/resume)',
-    setup: [],
+    setup: async (call) => {
+      // Use debugger_pause directly for deterministic pause
+      const pauseResult = await call('debugger_pause', {});
+      const pauseFailed =
+        typeof pauseResult === 'object' &&
+        pauseResult !== null &&
+        (pauseResult as { success?: unknown }).success === false;
+
+      if (pauseFailed) {
+        return;
+      }
+
+      await call('debugger_wait_for_paused', { timeout: 5000 });
+    },
     tools: [
-      'debugger_evaluate_global', 'debugger_pause', 'debugger_wait_for_paused',
-      'debugger_get_paused_state', 'debugger_evaluate',
-      'get_call_stack', 'get_scope_variables_enhanced', 'get_object_properties',
-      'debugger_step_over', 'debugger_step_into', 'debugger_step_out',
+      'debugger_pause',
+      'debugger_wait_for_paused',
+      'debugger_get_paused_state',
+      'get_call_stack',
+      'debugger_evaluate',
+      'get_scope_variables_enhanced',
+      'get_object_properties',
+      'debugger_step',
       'debugger_resume',
     ],
   },
   {
     name: 'Debugger Session',
+    concurrent: true,
     setup: [],
-    tools: ['debugger_save_session', 'debugger_list_sessions', 'debugger_export_session'],
+    tools: ['debugger_session'],
   },
 ];

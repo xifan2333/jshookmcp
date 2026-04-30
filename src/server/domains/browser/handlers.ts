@@ -6,9 +6,6 @@ export {
   PageInteractionHandlers,
   PageEvaluationHandlers,
   PageDataHandlers,
-  DOMQueryHandlers,
-  DOMStyleHandlers,
-  DOMSearchHandlers,
   ConsoleHandlers,
   ScriptManagementHandlers,
   CaptchaHandlers,
@@ -17,4 +14,3 @@ export {
   IndexedDBDumpHandlers,
   DetailedDataHandlers,
 } from '@server/domains/browser/handlers.impl';
-

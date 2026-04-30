@@ -1,190 +1,181 @@
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { tool } from '@server/registry/tool-builder';
 
 export const browserRuntimeTools: Tool[] = [
-  {
-    name: 'get_detailed_data',
-    description: ` Retrieve detailed data using detailId token.
-
-When tools return large data, they provide a detailId instead of full data to prevent context overflow.
-Use this tool to retrieve the full data or specific parts.
-
-Examples:
-- get_detailed_data("detail_abc123") -> Get full data
-- get_detailed_data("detail_abc123", path="frontierSign") -> Get specific property
-- get_detailed_data("detail_abc123", path="methods.0") -> Get first method`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        detailId: {
-          type: 'string',
-          description: 'Detail ID token from previous tool response',
-        },
-        path: {
-          type: 'string',
-          description: 'Optional: Path to specific data (e.g., "frontierSign" or "methods.0")',
-        },
-      },
-      required: ['detailId'],
-    },
-  },
-
-  {
-    name: 'browser_launch',
-    description: `Launch browser instance.
-
-Drivers:
-- chrome (default): rebrowser-puppeteer-core, Chromium-based, full CDP support (debugger, network, stealth scripts, etc.)
-- camoufox: Firefox-based anti-detect browser, C++ engine-level fingerprint spoofing.
-  Requires binaries first: npx camoufox-js fetch
-  Note: CDP tools (debugger, network monitor, etc.) are not available in camoufox mode.
-
-Modes:
-- launch (default): launch a local browser instance
-- connect: reuse an existing browser instance
-  - chrome: connect via browserURL (http://host:port) or wsEndpoint
-  - camoufox: connect via wsEndpoint from camoufox_server_launch`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        driver: {
-          type: 'string',
-          description:
-            'Browser driver. chrome = rebrowser-puppeteer-core (full CDP support). camoufox = Firefox anti-detect (requires: npx camoufox-js fetch).',
-          enum: ['chrome', 'camoufox'],
-          default: 'chrome',
-        },
-        headless: {
-          type: 'boolean',
-          description: 'Run headless (default follows PUPPETEER_HEADLESS env; set false to show browser window for manual login)',
-          default: false,
-        },
-        os: {
-          type: 'string',
-          description: 'OS fingerprint to spoof (camoufox only)',
-          enum: ['windows', 'macos', 'linux'],
-          default: 'windows',
-        },
-        mode: {
-          type: 'string',
-          description:
-            'Launch mode. launch = start local browser. connect = reuse existing browser (chrome: browserURL/wsEndpoint, camoufox: wsEndpoint).',
-          enum: ['launch', 'connect'],
-          default: 'launch',
-        },
-        browserURL: {
-          type: 'string',
-          description:
-            'HTTP URL of existing browser debug endpoint (chrome connect mode). Example: http://127.0.0.1:9222',
-        },
-        wsEndpoint: {
-          type: 'string',
-          description:
-            'WebSocket endpoint to connect to (chrome or camoufox connect mode). For camoufox, get this from camoufox_server_launch.',
-        },
-      },
-    },
-  },
-  {
-    name: 'camoufox_server_launch',
-    description: `Launch a Camoufox WebSocket server for multi-process / remote connections.
-
-Use this when you need concurrent browser instances or want to manage the browser lifecycle separately from the automation client.
-
-Steps:
-1. Call camoufox_server_launch → get wsEndpoint
-2. Call browser_launch(driver="camoufox", mode="connect", wsEndpoint=<endpoint>) from one or more sessions
-3. Use page_navigate and other tools normally
-4. Call camoufox_server_close when done
-
-Requires binaries: npx camoufox-js fetch`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        port: {
-          type: 'number',
-          description: 'Port to listen on (default: auto-assigned)',
-        },
-        ws_path: {
-          type: 'string',
-          description: 'WebSocket path (default: auto-generated)',
-        },
-        os: {
-          type: 'string',
-          description: 'OS fingerprint to spoof',
-          enum: ['windows', 'macos', 'linux'],
-          default: 'windows',
-        },
-        headless: {
-          type: 'boolean',
-          description: 'Run headless (default: true)',
-          default: true,
-        },
-      },
-    },
-  },
-  {
-    name: 'camoufox_server_close',
-    description: 'Close the Camoufox WebSocket server. Connected clients are disconnected.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'camoufox_server_status',
-    description: 'Get the current status of the Camoufox WebSocket server (running, wsEndpoint).',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'browser_attach',
-    description: `Attach to an existing browser instance via Chrome DevTools Protocol (CDP).
-
-Use this when a browser is already running with remote debugging enabled.
-Supports both browserURL (http://host:port) and WebSocket endpoint (ws://...).
-
-Example:
-- browser_attach(browserURL="http://127.0.0.1:9222")
-- browser_attach(wsEndpoint="ws://127.0.0.1:9222/devtools/browser/xxx")
-- browser_attach(browserURL="http://127.0.0.1:9222", pageIndex=0)
-
-After attaching, use page_navigate / page_screenshot / debugger_enable normally.`,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        browserURL: {
-          type: 'string',
-          description: 'HTTP URL of the remote debugging endpoint (e.g., http://127.0.0.1:9222)',
-        },
-        wsEndpoint: {
-          type: 'string',
-          description: 'WebSocket URL from /json/version (e.g., ws://127.0.0.1:9222/devtools/browser/xxx)',
-        },
-        pageIndex: {
-          type: 'number',
-          description: 'Index of the page/tab to activate (default: 0)',
-          default: 0,
-        },
-      },
-    },
-  },
-  {
-    name: 'browser_close',
-    description: 'Close browser instance',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-  {
-    name: 'browser_status',
-    description: 'Get browser status (running, pages count, version)',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-    },
-  },
-
+  tool('get_detailed_data', (t) =>
+    t
+      .desc('Retrieve large data by detailId.')
+      .string('detailId', 'Detail ID from previous response')
+      .string('path', 'Path to specific nested data')
+      .required('detailId')
+      .query(),
+  ),
+  tool('browser_launch', (t) =>
+    t
+      .desc('Launch or connect to a browser.')
+      .enum('driver', ['chrome', 'camoufox'], 'Browser driver', { default: 'chrome' })
+      .boolean('headless', 'Run headless', { default: false })
+      .enum('os', ['windows', 'macos', 'linux'], 'OS fingerprint (camoufox)', {
+        default: 'windows',
+      })
+      .enum('mode', ['launch', 'connect'], 'Launch or connect', { default: 'launch' })
+      .string('browserURL', 'Browser debug endpoint URL')
+      .string('wsEndpoint', 'WebSocket endpoint')
+      .boolean('autoConnect', 'Auto-detect local Chrome debug WebSocket', { default: false })
+      .enum('channel', ['stable', 'beta', 'dev', 'canary'], 'Chrome channel', {
+        default: 'stable',
+      })
+      .string('userDataDir', 'Chrome profile directory')
+      .array('args', { type: 'string' }, 'Extra Chrome launch args')
+      .boolean('enableV8NativesSyntax', 'Enable V8 native syntax for launched Chrome', {
+        default: true,
+      })
+      .boolean('geoip', 'Auto-resolve GeoIP (camoufox)', { default: false })
+      .boolean('humanize', 'Humanize cursor (camoufox)', { default: false })
+      .string('proxy', 'Proxy URL (camoufox)')
+      .boolean('blockImages', 'Block images (camoufox)', { default: false })
+      .boolean('blockWebrtc', 'Block WebRTC (camoufox)', { default: false })
+      .boolean('blockWebgl', 'Block WebGL (camoufox)', { default: false })
+      .string('locale', 'Firefox locale (camoufox)')
+      .array('addons', { type: 'string' }, 'Firefox addons (camoufox)')
+      .array('fonts', { type: 'string' }, 'Custom fonts (camoufox)')
+      .array('excludeAddons', { type: 'string' }, 'Addons to exclude (camoufox)')
+      .boolean('customFontsOnly', 'Only use custom fonts (camoufox)', { default: false })
+      .object(
+        'screen',
+        { width: { type: 'number' }, height: { type: 'number' } },
+        'Screen resolution (camoufox)',
+      )
+      .object(
+        'window',
+        { width: { type: 'number' }, height: { type: 'number' } },
+        'Window size (camoufox)',
+      )
+      .prop('fingerprint', {
+        type: 'object',
+        description: 'Pre-generated fingerprint (camoufox)',
+        additionalProperties: true,
+      })
+      .prop('webglConfig', {
+        type: 'object',
+        description: 'WebGL config (camoufox)',
+        additionalProperties: true,
+      })
+      .prop('firefoxUserPrefs', {
+        type: 'object',
+        description: 'Firefox about:config overrides (camoufox)',
+        additionalProperties: true,
+      })
+      .boolean('mainWorldEval', 'Main world eval (camoufox)', { default: false })
+      .boolean('enableCache', 'Enable cache (camoufox)', { default: false })
+      .openWorld(),
+  ),
+  tool('camoufox_server', (t) =>
+    t
+      .desc('Manage Camoufox WebSocket server.')
+      .enum('action', ['launch', 'close', 'status'], 'Action')
+      .number('port', 'Listen port (launch)')
+      .string('ws_path', 'WebSocket path (launch)')
+      .enum('os', ['windows', 'macos', 'linux'], 'OS fingerprint (launch)', {
+        default: 'windows',
+      })
+      .boolean('headless', 'Headless (launch)', { default: true })
+      .boolean('geoip', 'GeoIP (launch)', { default: false })
+      .boolean('humanize', 'Humanize cursor (launch)', { default: false })
+      .string('proxy', 'Proxy URL (launch)')
+      .boolean('blockImages', 'Block images (launch)', { default: false })
+      .boolean('blockWebrtc', 'Block WebRTC (launch)', { default: false })
+      .boolean('blockWebgl', 'Block WebGL (launch)', { default: false })
+      .string('locale', 'Firefox locale (launch)')
+      .array('addons', { type: 'string' }, 'Addons (launch)')
+      .array('fonts', { type: 'string' }, 'Fonts (launch)')
+      .array('excludeAddons', { type: 'string' }, 'Excluded addons (launch)')
+      .boolean('customFontsOnly', 'Only custom fonts (launch)', { default: false })
+      .object(
+        'screen',
+        { width: { type: 'number' }, height: { type: 'number' } },
+        'Screen resolution (launch)',
+      )
+      .object(
+        'window',
+        { width: { type: 'number' }, height: { type: 'number' } },
+        'Window size (launch)',
+      )
+      .prop('fingerprint', {
+        type: 'object',
+        description: 'Pre-generated fingerprint (launch)',
+        additionalProperties: true,
+      })
+      .prop('webglConfig', {
+        type: 'object',
+        description: 'WebGL config (launch)',
+        additionalProperties: true,
+      })
+      .prop('firefoxUserPrefs', {
+        type: 'object',
+        description: 'Firefox about:config overrides (launch)',
+        additionalProperties: true,
+      })
+      .boolean('mainWorldEval', 'Main world eval (launch)', { default: false })
+      .boolean('enableCache', 'Enable cache (launch)', { default: false })
+      .required('action')
+      .destructive(),
+  ),
+  tool('browser_attach', (t) =>
+    t
+      .desc('Attach to a running browser via CDP.')
+      .string('browserURL', 'Debug endpoint URL')
+      .string('wsEndpoint', 'WebSocket URL')
+      .boolean('autoConnect', 'Auto-detect local Chrome debug WebSocket', { default: false })
+      .enum('channel', ['stable', 'beta', 'dev', 'canary'], 'Chrome channel', {
+        default: 'stable',
+      })
+      .string('userDataDir', 'Chrome profile directory')
+      .number('pageIndex', 'Tab index to activate', { default: 0 })
+      .openWorld(),
+  ),
+  tool('browser_list_cdp_targets', (t) =>
+    t
+      .desc('List CDP targets.')
+      .string('browserURL', 'Browser URL')
+      .string('wsEndpoint', 'WebSocket endpoint')
+      .boolean('autoConnect', 'Auto-detect local Chrome debug WebSocket', { default: false })
+      .enum('channel', ['stable', 'beta', 'dev', 'canary'], 'Chrome channel', {
+        default: 'stable',
+      })
+      .string('userDataDir', 'Chrome profile directory')
+      .string('type', 'Target type filter')
+      .array('types', { type: 'string' }, 'Target types to include')
+      .string('targetId', 'Exact targetId filter')
+      .string('urlPattern', 'URL substring filter')
+      .string('titlePattern', 'Title substring filter')
+      .boolean('attachedOnly', 'Only attached targets', { default: false })
+      .boolean('discoverOOPIF', 'Auto-discover cross-origin iframes', { default: true })
+      .query()
+      .openWorld(),
+  ),
+  tool('browser_attach_cdp_target', (t) =>
+    t
+      .desc('Attach to a CDP target by targetId.')
+      .string('targetId', 'Target ID')
+      .required('targetId'),
+  ),
+  tool('browser_detach_cdp_target', (t) =>
+    t.desc('Detach the current CDP target session.').destructive(),
+  ),
+  tool('browser_evaluate_cdp_target', (t) =>
+    t
+      .desc('Evaluate JS in the attached CDP target.')
+      .string('code', 'JavaScript code')
+      .string('script', 'Alias of code')
+      .boolean('returnByValue', 'Return by value', { default: true })
+      .boolean('awaitPromise', 'Await promises', { default: true })
+      .boolean('autoSummarize', 'Summarize large results', { default: true })
+      .number('maxSize', 'Max size before summarizing', { default: 51200 })
+      .array('fieldFilter', { type: 'string' }, 'Field names to strip')
+      .boolean('stripBase64', 'Strip base64 payloads', { default: false })
+      .required('code'),
+  ),
+  tool('browser_close', (t) => t.desc('Close browser.').destructive()),
+  tool('browser_status', (t) => t.desc('Browser status.').query()),
 ];

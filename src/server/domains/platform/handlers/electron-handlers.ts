@@ -24,13 +24,9 @@ import {
   type ParsedAsar,
 } from '@server/domains/platform/handlers/platform-utils';
 
-// ---------------------------------------------------------------------------
-// Private helpers
-// ---------------------------------------------------------------------------
+// ── Private helpers ──
 
-// ---------------------------------------------------------------------------
-// Public handler class
-// ---------------------------------------------------------------------------
+// ── Public handler class ──
 
 export class ElectronHandlers {
   private collector: CodeCollector;
@@ -86,7 +82,7 @@ export class ElectronHandlers {
       const outputDirectory = await resolveOutputDirectory(
         'asar-extract',
         basename(absoluteInputPath, extname(absoluteInputPath)),
-        outputDirArg
+        outputDirArg,
       );
 
       let extractedFiles = 0;
@@ -96,8 +92,7 @@ export class ElectronHandlers {
         if (entry.unpacked) {
           failedFiles.push({
             path: entry.path,
-            reason:
-              'Entry is marked as unpacked and not stored inside app.asar',
+            reason: 'Entry is marked as unpacked and not stored inside app.asar',
           });
           continue;
         }
@@ -115,10 +110,7 @@ export class ElectronHandlers {
 
         try {
           const data = asarBuffer.subarray(start, end);
-          const outputPath = resolveSafeOutputPath(
-            outputDirectory.absolutePath,
-            entry.path
-          );
+          const outputPath = resolveSafeOutputPath(outputDirectory.absolutePath, entry.path);
 
           await mkdir(dirname(outputPath), { recursive: true });
           await writeFile(outputPath, data);
@@ -162,9 +154,7 @@ export class ElectronHandlers {
 
       const absoluteAppPath = resolve(appPath);
       const appStats = await stat(absoluteAppPath);
-      const scanRoot = appStats.isDirectory()
-        ? absoluteAppPath
-        : dirname(absoluteAppPath);
+      const scanRoot = appStats.isDirectory() ? absoluteAppPath : dirname(absoluteAppPath);
 
       const asarCandidates = [
         join(scanRoot, 'resources', 'app.asar'),
@@ -207,17 +197,11 @@ export class ElectronHandlers {
 
       if (parsedAsar && asarBuffer) {
         const packageEntry = parsedAsar.files.find(
-          (entry) =>
-            entry.path === 'package.json' ||
-            entry.path.endsWith('/package.json')
+          (entry) => entry.path === 'package.json' || entry.path.endsWith('/package.json'),
         );
 
         if (packageEntry) {
-          const packageText = readAsarEntryText(
-            asarBuffer,
-            parsedAsar,
-            packageEntry.path
-          );
+          const packageText = readAsarEntryText(asarBuffer, parsedAsar, packageEntry.path);
 
           if (packageText) {
             try {
@@ -228,14 +212,10 @@ export class ElectronHandlers {
                 packageSource = 'asar';
               }
             } catch (error) {
-              logger.warn(
-                'electron_inspect_app invalid package.json in asar',
-                {
-                  packagePath: packageEntry.path,
-                  error:
-                    error instanceof Error ? error.message : String(error),
-                }
-              );
+              logger.warn('electron_inspect_app invalid package.json in asar', {
+                packagePath: packageEntry.path,
+                error: error instanceof Error ? error.message : String(error),
+              });
             }
           }
         }
@@ -264,8 +244,7 @@ export class ElectronHandlers {
         return toTextResponse({
           success: false,
           tool: 'electron_inspect_app',
-          error:
-            'Cannot locate package.json in app directory or app.asar',
+          error: 'Cannot locate package.json in app directory or app.asar',
           appPath: absoluteAppPath.replace(/\\/g, '/'),
           scanRoot: scanRoot.replace(/\\/g, '/'),
           asarPath: asarPath ? asarPath.replace(/\\/g, '/') : null,
@@ -274,33 +253,26 @@ export class ElectronHandlers {
       }
 
       const mainEntry =
-        typeof packageJson.main === 'string' &&
-        packageJson.main.trim().length > 0
+        typeof packageJson.main === 'string' && packageJson.main.trim().length > 0
           ? packageJson.main.trim()
           : 'index.js';
 
-      const version =
-        typeof packageJson.version === 'string'
-          ? packageJson.version
-          : null;
+      const version = typeof packageJson.version === 'string' ? packageJson.version : null;
 
       const dependenciesRaw = packageJson.dependencies;
-      const dependencies = isRecord(dependenciesRaw)
-        ? Object.keys(dependenciesRaw).sort()
-        : [];
+      const dependencies = isRecord(dependenciesRaw) ? Object.keys(dependenciesRaw).toSorted() : [];
 
       let mainScriptSource = '';
       let mainScriptPath = '';
 
       if (packageSource === 'asar' && parsedAsar && asarBuffer) {
-        const packageBase =
-          packageJsonPath.length > 0 ? dirname(packageJsonPath) : '';
+        const packageBase = packageJsonPath.length > 0 ? dirname(packageJsonPath) : '';
         const candidateMainPaths = Array.from(
           new Set([
             sanitizeArchiveRelativePath(join(packageBase, mainEntry)),
             sanitizeArchiveRelativePath(mainEntry),
             sanitizeArchiveRelativePath(basename(mainEntry)),
-          ])
+          ]),
         ).filter((value) => value.length > 0);
 
         for (const candidate of candidateMainPaths) {
@@ -314,14 +286,10 @@ export class ElectronHandlers {
 
         if (mainScriptSource.length === 0) {
           const fallbackEntry = parsedAsar.files.find(
-            (entry) => basename(entry.path) === basename(mainEntry)
+            (entry) => basename(entry.path) === basename(mainEntry),
           );
           if (fallbackEntry) {
-            const fallbackText = readAsarEntryText(
-              asarBuffer,
-              parsedAsar,
-              fallbackEntry.path
-            );
+            const fallbackText = readAsarEntryText(asarBuffer, parsedAsar, fallbackEntry.path);
             if (typeof fallbackText === 'string') {
               mainScriptSource = fallbackText;
               mainScriptPath = fallbackEntry.path;
@@ -339,14 +307,10 @@ export class ElectronHandlers {
               mainScriptSource = await readFile(absoluteMainPath, 'utf-8');
               mainScriptPath = absoluteMainPath;
             } catch (error) {
-              logger.warn(
-                'electron_inspect_app failed to read main script',
-                {
-                  absoluteMainPath,
-                  error:
-                    error instanceof Error ? error.message : String(error),
-                }
-              );
+              logger.warn('electron_inspect_app failed to read main script', {
+                absoluteMainPath,
+                error: error instanceof Error ? error.message : String(error),
+              });
             }
           }
         }
@@ -376,9 +340,7 @@ export class ElectronHandlers {
       }
 
       const devToolsEnabled =
-        parsedHints.devToolsEnabled !== null
-          ? parsedHints.devToolsEnabled
-          : true;
+        parsedHints.devToolsEnabled !== null ? parsedHints.devToolsEnabled : true;
 
       return toTextResponse({
         success: true,
@@ -386,14 +348,12 @@ export class ElectronHandlers {
         scanRoot: scanRoot.replace(/\\/g, '/'),
         mainEntry,
         version,
-        preloadScripts: Array.from(preloadScripts).sort(),
+        preloadScripts: Array.from(preloadScripts).toSorted(),
         dependencies,
         devToolsEnabled,
         packageSource,
         packagePath:
-          packageSource === 'filesystem'
-            ? toDisplayPath(packageJsonPath)
-            : packageJsonPath,
+          packageSource === 'filesystem' ? toDisplayPath(packageJsonPath) : packageJsonPath,
         mainScriptPath:
           mainScriptPath.length > 0
             ? packageSource === 'filesystem'
@@ -402,13 +362,123 @@ export class ElectronHandlers {
             : null,
         asarPath: asarPath ? toDisplayPath(asarPath) : null,
         browserWindowDetected:
-          mainScriptSource.length > 0
-            ? mainScriptSource.includes('BrowserWindow')
-            : false,
+          mainScriptSource.length > 0 ? mainScriptSource.includes('BrowserWindow') : false,
         collectorState: getCollectorState(this.collector),
       });
     } catch (error) {
       return toErrorResponse('electron_inspect_app', error);
+    }
+  }
+
+  /**
+   * asar_search — regex search inside ASAR archive files.
+   * Pattern is agent-provided, no hardcoded defaults.
+   */
+  async handleAsarSearch(args: Record<string, unknown>) {
+    try {
+      const inputPath = parseStringArg(args, 'inputPath', true);
+      const searchPattern = parseStringArg(args, 'pattern', true);
+      if (!inputPath) throw new Error('inputPath is required');
+      if (!searchPattern) throw new Error('pattern is required');
+
+      const fileGlob = parseStringArg(args, 'fileGlob') || '*.js';
+      const maxResults =
+        typeof args.maxResults === 'number' && args.maxResults > 0 ? args.maxResults : 100;
+
+      const searchAbsPath = resolve(inputPath);
+      if (!(await pathExists(searchAbsPath))) {
+        return toTextResponse({
+          success: false,
+          tool: 'asar_search',
+          error: `File does not exist: ${inputPath}`,
+        });
+      }
+
+      const searchAsarBuf = await readFile(searchAbsPath);
+      const searchParsed = parseAsarBuffer(searchAsarBuf);
+
+      // Determine which extensions to include from fileGlob
+      const globExt = fileGlob.startsWith('*.') ? fileGlob.slice(1) : null;
+
+      const matchingFiles = searchParsed.files.filter((entry) => {
+        if (entry.unpacked || entry.size <= 0) return false;
+        if (globExt) {
+          return extname(entry.path).toLowerCase() === globExt.toLowerCase();
+        }
+        return true;
+      });
+
+      let regex: RegExp;
+      try {
+        regex = new RegExp(searchPattern, 'gi');
+      } catch {
+        return toTextResponse({
+          success: false,
+          tool: 'asar_search',
+          error: `Invalid regex pattern: ${searchPattern}`,
+        });
+      }
+
+      const matches: Array<{
+        filePath: string;
+        matchCount: number;
+        matchLines: Array<{ lineNumber: number; text: string }>;
+      }> = [];
+      let totalMatches = 0;
+      let filesScanned = 0;
+
+      for (const entry of matchingFiles) {
+        if (totalMatches >= maxResults) break;
+
+        const start = searchParsed.dataOffset + entry.offset;
+        const end = start + entry.size;
+        if (start < 0 || end > searchAsarBuf.length || end < start) continue;
+
+        // Skip very large files (>512KB)
+        if (entry.size > 512_000) continue;
+
+        const content = searchAsarBuf.subarray(start, end).toString('utf-8');
+        filesScanned++;
+
+        // Reset regex state
+        regex.lastIndex = 0;
+
+        const lines = content.split('\n');
+        const fileMatches: Array<{ lineNumber: number; text: string }> = [];
+
+        for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+          if (totalMatches >= maxResults) break;
+          const line = lines[lineIdx];
+          if (!line) continue;
+          regex.lastIndex = 0;
+          if (regex.test(line)) {
+            fileMatches.push({
+              lineNumber: lineIdx + 1,
+              text: line.slice(0, 200),
+            });
+            totalMatches++;
+          }
+        }
+
+        if (fileMatches.length > 0) {
+          matches.push({
+            filePath: entry.path,
+            matchCount: fileMatches.length,
+            matchLines: fileMatches,
+          });
+        }
+      }
+
+      return toTextResponse({
+        success: true,
+        tool: 'asar_search',
+        matches,
+        totalMatches,
+        filesScanned,
+        pattern: searchPattern,
+      });
+    } catch (error) {
+      return toErrorResponse('asar_search', error);
     }
   }
 }

@@ -1,4 +1,5 @@
 import type { DebuggerManager } from '@server/domains/shared/modules';
+import { argString } from '@server/domains/shared/parse-args';
 
 interface WatchExpressionsHandlersDeps {
   debuggerManager: DebuggerManager;
@@ -19,8 +20,8 @@ export class WatchExpressionsHandlers {
 
   async handleWatchAdd(args: Record<string, unknown>) {
     try {
-      const expression = args.expression as string;
-      const name = args.name as string | undefined;
+      const expression = argString(args, 'expression', '');
+      const name = argString(args, 'name');
 
       const watchManager = this.deps.debuggerManager.getWatchManager();
       const watchId = watchManager.addWatch(expression, name);
@@ -38,7 +39,7 @@ export class WatchExpressionsHandlers {
                 name: name || expression,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -55,7 +56,7 @@ export class WatchExpressionsHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -65,7 +66,7 @@ export class WatchExpressionsHandlers {
 
   async handleWatchRemove(args: Record<string, unknown>) {
     try {
-      const watchId = args.watchId as string;
+      const watchId = argString(args, 'watchId', '');
       const watchManager = this.deps.debuggerManager.getWatchManager();
       const removed = watchManager.removeWatch(watchId);
 
@@ -80,7 +81,7 @@ export class WatchExpressionsHandlers {
                 watchId,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -97,7 +98,7 @@ export class WatchExpressionsHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -121,7 +122,7 @@ export class WatchExpressionsHandlers {
                 watches,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -138,7 +139,7 @@ export class WatchExpressionsHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -148,7 +149,7 @@ export class WatchExpressionsHandlers {
 
   async handleWatchEvaluateAll(args: Record<string, unknown>) {
     try {
-      const callFrameId = args.callFrameId as string | undefined;
+      const callFrameId = argString(args, 'callFrameId');
       const watchManager = this.deps.debuggerManager.getWatchManager();
       const results = await watchManager.evaluateAll(callFrameId);
 
@@ -163,7 +164,7 @@ export class WatchExpressionsHandlers {
                 results,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -180,7 +181,7 @@ export class WatchExpressionsHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -203,7 +204,7 @@ export class WatchExpressionsHandlers {
                 message: 'All watch expressions cleared',
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -220,7 +221,7 @@ export class WatchExpressionsHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],

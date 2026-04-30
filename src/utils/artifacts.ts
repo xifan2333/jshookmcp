@@ -4,7 +4,7 @@
  */
 
 import { mkdir } from 'node:fs/promises';
-import { resolve, relative, normalize, sep } from 'node:path';
+import { resolve, relative, normalize, sep, isAbsolute } from 'node:path';
 import { getProjectRoot } from '@utils/outputPaths';
 
 export type ArtifactCategory =
@@ -38,15 +38,16 @@ export async function resolveArtifactPath(options: {
   const { category, toolName, target, ext, customDir } = options;
   const root = getProjectRoot();
 
-  const dir = customDir
-    ? resolve(root, customDir)
-    : resolve(root, ARTIFACT_BASE, category);
+  const dir = customDir ? resolve(root, customDir) : resolve(root, ARTIFACT_BASE, category);
 
   // PathGuard: ensure resolved dir stays under project root
   const normalizedRoot = normalize(root);
   const normalizedDir = normalize(dir);
-  if (normalizedDir !== normalizedRoot && !normalizedDir.startsWith(`${normalizedRoot}${sep}`)) {
-    throw new Error(`Path traversal blocked: artifact directory "${customDir}" escapes project root`);
+  const relativeDir = relative(normalizedRoot, normalizedDir);
+  if (relativeDir === '..' || relativeDir.startsWith(`..${sep}`) || isAbsolute(relativeDir)) {
+    throw new Error(
+      `Path traversal blocked: artifact directory "${customDir}" escapes project root`,
+    );
   }
 
   await mkdir(dir, { recursive: true });

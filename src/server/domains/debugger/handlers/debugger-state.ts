@@ -1,6 +1,7 @@
 import type { DebuggerManager } from '@server/domains/shared/modules';
 import type { RuntimeInspector } from '@server/domains/shared/modules';
 import { ToolError } from '@errors/ToolError';
+import { argNumber } from '@server/domains/shared/parse-args';
 
 interface DebuggerStateHandlersDeps {
   debuggerManager: DebuggerManager;
@@ -11,7 +12,7 @@ export class DebuggerStateHandlers {
   constructor(private deps: DebuggerStateHandlersDeps) {}
 
   async handleDebuggerWaitForPaused(args: Record<string, unknown>) {
-    const timeout = (args.timeout as number) || 30000;
+    const timeout = argNumber(args, 'timeout', 30000);
 
     try {
       const pausedState = await this.deps.debuggerManager.waitForPaused(timeout);
@@ -29,7 +30,7 @@ export class DebuggerStateHandlers {
                 hitBreakpoints: pausedState.hitBreakpoints,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -48,10 +49,11 @@ export class DebuggerStateHandlers {
               {
                 success: false,
                 paused: false,
-                message: error instanceof Error ? error.message : 'Timeout waiting for paused event',
+                message:
+                  error instanceof Error ? error.message : 'Timeout waiting for paused event',
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -73,7 +75,7 @@ export class DebuggerStateHandlers {
                 message: 'Debugger is not paused',
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -97,7 +99,7 @@ export class DebuggerStateHandlers {
               timestamp: pausedState.timestamp,
             },
             null,
-            2
+            2,
           ),
         },
       ],
@@ -118,7 +120,7 @@ export class DebuggerStateHandlers {
                 message: 'Not in paused state. Set a breakpoint and trigger it first.',
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -145,7 +147,7 @@ export class DebuggerStateHandlers {
               },
             },
             null,
-            2
+            2,
           ),
         },
       ],

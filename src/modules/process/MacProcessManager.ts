@@ -5,7 +5,7 @@
  * Supports: Chrome/Chromium, general macOS processes
  */
 
-import { exec, spawn } from 'child_process';
+import { exec, execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { logger } from '@utils/logger';
 import {
@@ -13,11 +13,15 @@ import {
   DEFAULT_DEBUG_PORT,
   PROCESS_LIST_MAX_BUFFER_BYTES,
   PROCESS_LAUNCH_WAIT_MS,
+  EXTERNAL_TOOL_PROBE_TIMEOUT_MS,
+  NATIVE_ADMIN_CHECK_TIMEOUT_MS,
 } from '@src/constants';
 import { ScriptLoader } from '@native/ScriptLoader';
-import { ProcessInfo, WindowInfo } from '@modules/process/ProcessManager';
+import { ProcessRegistry } from '@utils/ProcessRegistry';
+import type { ProcessInfo, WindowInfo } from '@modules/process/ProcessManager';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 /** Strip shell metacharacters from a grep pattern to prevent command injection. */
 function sanitizePattern(s: string): string {
@@ -31,7 +35,10 @@ function safePid(pid: number): number {
   return n;
 }
 
-function renderScriptTemplate(template: string, placeholders: Record<string, string | number>): string {
+function renderScriptTemplate(
+  template: string,
+  placeholders: Record<string, string | number>,
+): string {
   let output = template;
   for (const [key, value] of Object.entries(placeholders)) {
     const marker = new RegExp(`\\{\\{${key}\\}\\}`, 'g');
@@ -66,15 +73,17 @@ export class MacProcessManager {
    */
   async findProcesses(pattern: string): Promise<ProcessInfo[]> {
     try {
-      // Use ps command for process enumeration
       const safePattern = sanitizePattern(pattern);
       const { stdout } = await execAsync(
         `ps aux | grep -i "${safePattern}" | grep -v grep || true`,
-        { maxBuffer: PROCESS_LIST_MAX_BUFFER_BYTES }
+        { maxBuffer: PROCESS_LIST_MAX_BUFFER_BYTES },
       );
 
       const processes: ProcessInfo[] = [];
-      const lines = stdout.trim().split('\n').filter(line => line.trim());
+      const lines = stdout
+        .trim()
+        .split('\n')
+        .filter((line) => line.trim());
 
       for (const line of lines) {
         const parts = line.trim().split(/\s+/);
@@ -109,12 +118,14 @@ export class MacProcessManager {
   async getProcessByPid(pid: number): Promise<ProcessInfo | null> {
     try {
       pid = safePid(pid);
-      // Use ps with specific PID
       const { stdout } = await execAsync(
-        `ps -p ${pid} -o pid,ppid,pcpu,pmem,comm,args 2>/dev/null || echo ""`
+        `ps -p ${pid} -o pid,ppid,pcpu,pmem,comm,args 2>/dev/null || echo ""`,
       );
 
-      const lines = stdout.trim().split('\n').filter(line => line.trim());
+      const lines = stdout
+        .trim()
+        .split('\n')
+        .filter((line) => line.trim());
       if (lines.length < 2) {
         return null;
       }
@@ -160,13 +171,11 @@ export class MacProcessManager {
   async getProcessWindows(pid: number): Promise<WindowInfo[]> {
     try {
       pid = safePid(pid);
-      // Get process name first
       const process = await this.getProcessByPid(pid);
       if (!process) {
         return [];
       }
 
-      // Use AppleScript to get window information
       const appleScript = `
         tell application "System Events"
           set processList to {}
@@ -196,15 +205,12 @@ export class MacProcessManager {
 
       const { stdout } = await execAsync(
         `osascript -e '${appleScript.replace(/'/g, "'\"'\"'")}' 2>/dev/null || echo "[]"`,
-        { timeout: 5000 }
+        { timeout: EXTERNAL_TOOL_PROBE_TIMEOUT_MS },
       );
 
-      // Parse AppleScript output
       const windows: WindowInfo[] = [];
 
-      // AppleScript returns a list format, parse it
       if (stdout.trim() && stdout.trim() !== '[]') {
-        // Simple parsing for window titles
         const titles = stdout.match(/title:([^,}]+)/g);
         if (titles) {
           for (const title of titles) {
@@ -235,14 +241,15 @@ export class MacProcessManager {
     try {
       pid = safePid(pid);
       const loader = new ScriptLoader();
-      const pythonTemplate = await loader.loadScript('process-list.py');
+      const pythonTemplate = await loader.loadScript('process_list.py');
       const pythonScript = renderScriptTemplate(pythonTemplate, {
         PID: pid,
       });
 
-      const { stdout } = await execAsync(
-        `python3 -c "${pythonScript.replace(/"/g, '\\"')}" 2>/dev/null || echo "[]"`
-      );
+      const { stdout } = await execFileAsync('python3', ['-c', pythonScript], {
+        timeout: NATIVE_ADMIN_CHECK_TIMEOUT_MS * 2,
+        windowsHide: true,
+      });
 
       const windows: WindowInfo[] = [];
 
@@ -255,12 +262,14 @@ export class MacProcessManager {
             className: win.className,
             processId: win.processId,
             threadId: 0,
-            bounds: win.bounds ? {
-              x: win.bounds.X || 0,
-              y: win.bounds.Y || 0,
-              width: win.bounds.Width || 0,
-              height: win.bounds.Height || 0,
-            } : undefined,
+            bounds: win.bounds
+              ? {
+                  x: win.bounds.X || 0,
+                  y: win.bounds.Y || 0,
+                  width: win.bounds.Width || 0,
+                  height: win.bounds.Height || 0,
+                }
+              : undefined,
           });
         }
       } catch {
@@ -284,7 +293,6 @@ export class MacProcessManager {
     };
 
     try {
-      // Find all chrome/chromium processes
       const processes = await this.findProcesses('chrome');
 
       // Batch-fetch detailed info to avoid N+1 sequential exec calls
@@ -342,9 +350,7 @@ export class MacProcessManager {
   async getProcessCommandLine(pid: number): Promise<{ commandLine?: string; parentPid?: number }> {
     try {
       pid = safePid(pid);
-      const { stdout } = await execAsync(
-        `ps -p ${pid} -o ppid=,args= 2>/dev/null || echo ""`
-      );
+      const { stdout } = await execAsync(`ps -p ${pid} -o ppid=,args= 2>/dev/null || echo ""`);
 
       const parts = stdout.trim().split(/\s+/);
       if (parts.length >= 2) {
@@ -364,15 +370,15 @@ export class MacProcessManager {
   /**
    * Check if a process has a debug port enabled
    */
-  async checkDebugPort(pid: number): Promise<number | null> {
+  async checkDebugPort(pid: number, options?: { commandLine?: string }): Promise<number | null> {
     try {
       pid = safePid(pid);
-      // Check for --remote-debugging-port in command line
-      const { commandLine } = await this.getProcessCommandLine(pid);
+      const commandLine =
+        options?.commandLine ?? (await this.getProcessCommandLine(pid)).commandLine;
 
       if (commandLine) {
         const match = commandLine.match(/--remote-debugging-port=(\d+)/);
-        if (match && match[1]) {
+        if (match?.[1]) {
           return parseInt(match[1], 10);
         }
       }
@@ -380,7 +386,7 @@ export class MacProcessManager {
       // Check listening ports using lsof
       const { stdout } = await execAsync(
         `lsof -Pan -p ${pid} -i 2>/dev/null | grep LISTEN || true`,
-        { maxBuffer: 1024 * 1024 }
+        { maxBuffer: 1024 * 1024 },
       );
 
       // Common debug ports
@@ -403,7 +409,7 @@ export class MacProcessManager {
   async launchWithDebug(
     executablePath: string,
     debugPort: number = DEFAULT_DEBUG_PORT,
-    args: string[] = []
+    args: string[] = [],
   ): Promise<ProcessInfo | null> {
     try {
       const debugArgs = [`--remote-debugging-port=${debugPort}`, ...args];
@@ -414,11 +420,15 @@ export class MacProcessManager {
       });
 
       child.unref();
+      ProcessRegistry.register(child);
 
-      // Wait for process to start
-      await new Promise(resolve => setTimeout(resolve, PROCESS_LAUNCH_WAIT_MS));
+      await new Promise((resolve) => setTimeout(resolve, PROCESS_LAUNCH_WAIT_MS));
 
-      const process = await this.getProcessByPid(child.pid || 0);
+      if (!child.pid) {
+        logger.error(`Failed to spawn process: PID is undefined for ${executablePath}`);
+        return null;
+      }
+      const process = await this.getProcessByPid(child.pid);
 
       logger.info(`Launched process with debug port ${debugPort}:`, {
         pid: child.pid,

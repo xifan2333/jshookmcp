@@ -1,6 +1,14 @@
 export { CodeAnalyzer } from '@modules/analyzer/CodeAnalyzer';
 export { CamoufoxBrowserManager } from '@modules/browser/CamoufoxBrowserManager';
 export { AICaptchaDetector } from '@modules/captcha/AICaptchaDetector';
+// Re-export types for convenience
+export type {
+  CaptchaType,
+  CaptchaProviderHint,
+  CaptchaDetectionResult,
+  AICaptchaDetectionResult,
+  CaptchaDetectionConfig,
+} from '@modules/captcha/types';
 export { CodeCollector } from '@modules/collector/CodeCollector';
 export { DOMInspector } from '@modules/collector/DOMInspector';
 export { PageController } from '@modules/collector/PageController';
@@ -15,8 +23,6 @@ export { ScriptManager } from '@modules/debugger/ScriptManager';
 export { BlackboxManager } from '@modules/debugger/BlackboxManager';
 export { ExternalToolRunner } from '@modules/external/ExternalToolRunner';
 export { ToolRegistry } from '@modules/external/ToolRegistry';
-export { AIHookGenerator } from '@modules/hook/AIHookGenerator';
-export type { AIHookRequest } from '@modules/hook/AIHookGenerator';
 export { HookManager } from '@modules/hook/HookManager';
 export { ConsoleMonitor } from '@modules/monitor/ConsoleMonitor';
 export { PerformanceMonitor } from '@modules/monitor/PerformanceMonitor';

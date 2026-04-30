@@ -1,5 +1,15 @@
+import { readFileSync } from 'fs';
 import { logger } from '@utils/logger';
-import { execAsync, executePowerShellScript, type MemoryRegion, type Platform } from '@modules/process/memory/types';
+import {
+  execAsync,
+  executePowerShellScript,
+  type MemoryRegion,
+  type Platform,
+} from '@modules/process/memory/types';
+import { nativeMemoryManager } from '@native/NativeMemoryManager';
+import { isKoffiAvailable } from '@native/NativeMemoryManager.utils';
+import { MEMORY_VMMAP_ENUM_TIMEOUT_MS, MEMORY_MODULES_TIMEOUT_MS } from '@src/constants';
+import { parseProcMaps, formatLinuxProtection } from './linux/mapsParser';
 
 interface DarwinMemoryRegion {
   baseAddress: string;
@@ -127,15 +137,43 @@ try {
 
 export async function enumerateRegions(
   platform: Platform,
-  pid: number
+  pid: number,
 ): Promise<{ success: boolean; regions?: EnumeratedRegion[]; error?: string }> {
+  // Linux: use /proc/pid/maps
+  if (platform === 'linux') {
+    try {
+      const mapsContent = readFileSync(`/proc/${pid}/maps`, 'utf-8');
+      const readableRegions = parseProcMaps(mapsContent).filter(
+        (region) => region.permissions.read,
+      );
+      const regions: MemoryRegion[] = readableRegions.map((region) => ({
+        baseAddress: `0x${region.start.toString(16)}`,
+        size: Number(region.end - region.start),
+        state: 'COMMIT',
+        protection: formatLinuxProtection(region.permissions),
+        isReadable: true,
+        type: region.pathname || 'anonymous',
+      }));
+      return { success: true, regions };
+    } catch (error) {
+      logger.error('Linux region enumeration failed:', error);
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   if (platform !== 'win32' && platform !== 'darwin') {
-    return { success: false, error: 'Region enumeration currently only implemented for Windows and macOS' };
+    return {
+      success: false,
+      error: 'Region enumeration currently only implemented for Windows, Linux, and macOS',
+    };
   }
 
   if (platform === 'darwin') {
     try {
-      const { stdout } = await execAsync(`vmmap -v ${pid}`, { timeout: 15000, maxBuffer: 1024 * 1024 * 5 });
+      const { stdout } = await execAsync(`vmmap -v ${pid}`, {
+        timeout: MEMORY_VMMAP_ENUM_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024 * 5,
+      });
       const regions: DarwinMemoryRegion[] = [];
       const regionRe = /^(\S[^\t]*?)\s{2,}([0-9a-f]+)-([0-9a-f]+)\s+\[.*?\]\s+([a-z-]+)\/([a-z-]+)/;
       for (const line of stdout.split('\n')) {
@@ -166,11 +204,33 @@ export async function enumerateRegions(
     }
   }
 
+  // Windows: try native first, fall back to PowerShell
+  if (isKoffiAvailable()) {
+    try {
+      const nativeResult = await nativeMemoryManager.enumerateRegions(pid);
+      if (nativeResult.success) {
+        return nativeResult;
+      }
+
+      logger.warn('Native Windows region enumeration failed, falling back to PowerShell', {
+        pid,
+        error: nativeResult.error,
+        nativeAvailable: isKoffiAvailable(),
+      });
+    } catch (error) {
+      logger.warn('Native Windows region enumeration threw, falling back to PowerShell', {
+        pid,
+        error: error instanceof Error ? error.message : String(error),
+        nativeAvailable: isKoffiAvailable(),
+      });
+    }
+  }
+
   try {
     const psScript = buildEnumerateRegionsScript(pid);
     const { stdout } = await executePowerShellScript(psScript, {
       maxBuffer: 1024 * 1024 * 10,
-      timeout: 30000,
+      timeout: MEMORY_MODULES_TIMEOUT_MS,
     });
 
     const _trimmed = stdout.trim();

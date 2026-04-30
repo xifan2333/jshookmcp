@@ -1,4 +1,5 @@
 import type { DebuggerManager } from '@server/domains/shared/modules';
+import { argString } from '@server/domains/shared/parse-args';
 
 interface EventBreakpointHandlersDeps {
   debuggerManager: DebuggerManager;
@@ -9,9 +10,11 @@ interface AdvancedFeatureCapable {
 }
 
 function hasEnsureAdvancedFeatures(
-  manager: DebuggerManager
+  manager: DebuggerManager,
 ): manager is DebuggerManager & AdvancedFeatureCapable {
-  return typeof (manager as { ensureAdvancedFeatures?: unknown }).ensureAdvancedFeatures === 'function';
+  return (
+    typeof (manager as { ensureAdvancedFeatures?: unknown }).ensureAdvancedFeatures === 'function'
+  );
 }
 
 function getErrorMessage(error: unknown): string {
@@ -35,8 +38,8 @@ export class EventBreakpointHandlers {
 
   async handleEventBreakpointSet(args: Record<string, unknown>) {
     try {
-      const eventName = args.eventName as string;
-      const targetName = args.targetName as string | undefined;
+      const eventName = argString(args, 'eventName', '');
+      const targetName = argString(args, 'targetName');
       await this.ensureAdvancedFeaturesIfSupported();
       const eventManager = this.deps.debuggerManager.getEventManager();
       const breakpointId = await eventManager.setEventListenerBreakpoint(eventName, targetName);
@@ -54,7 +57,7 @@ export class EventBreakpointHandlers {
                 targetName,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -71,7 +74,7 @@ export class EventBreakpointHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -81,7 +84,11 @@ export class EventBreakpointHandlers {
 
   async handleEventBreakpointSetCategory(args: Record<string, unknown>) {
     try {
-      const category = args.category as 'mouse' | 'keyboard' | 'timer' | 'websocket';
+      const category = argString(args, 'category', '') as
+        | 'mouse'
+        | 'keyboard'
+        | 'timer'
+        | 'websocket';
       await this.ensureAdvancedFeaturesIfSupported();
       const eventManager = this.deps.debuggerManager.getEventManager();
 
@@ -115,7 +122,7 @@ export class EventBreakpointHandlers {
                 breakpointIds,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -132,7 +139,7 @@ export class EventBreakpointHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -142,7 +149,7 @@ export class EventBreakpointHandlers {
 
   async handleEventBreakpointRemove(args: Record<string, unknown>) {
     try {
-      const breakpointId = args.breakpointId as string;
+      const breakpointId = argString(args, 'breakpointId', '');
       await this.ensureAdvancedFeaturesIfSupported();
       const eventManager = this.deps.debuggerManager.getEventManager();
       const removed = await eventManager.removeEventListenerBreakpoint(breakpointId);
@@ -158,7 +165,7 @@ export class EventBreakpointHandlers {
                 breakpointId,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -175,7 +182,7 @@ export class EventBreakpointHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -200,7 +207,7 @@ export class EventBreakpointHandlers {
                 breakpoints,
               },
               null,
-              2
+              2,
             ),
           },
         ],
@@ -217,7 +224,7 @@ export class EventBreakpointHandlers {
                 error: getErrorMessage(error),
               },
               null,
-              2
+              2,
             ),
           },
         ],

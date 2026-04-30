@@ -53,13 +53,14 @@ interface NetworkMonitorLike {
   clearInjectedBuffers(): Promise<InjectedBufferResult>;
   resetInjectedInterceptors(): Promise<ResetInjectedInterceptorsResult>;
   getStats(): NetworkStats;
-  injectXHRInterceptor(): Promise<void>;
-  injectFetchInterceptor(): Promise<void>;
+  injectXHRInterceptor(options?: { persistent?: boolean }): Promise<void>;
+  injectFetchInterceptor(options?: { persistent?: boolean }): Promise<void>;
   getXHRRequests(): Promise<NetworkRecord[]>;
   getFetchRequests(): Promise<NetworkRecord[]>;
 }
 
 interface NetworkCoreContext {
+  contextSwitchPending?: boolean;
   networkMonitor?: NetworkMonitorLike | null;
   playwrightNetworkMonitor?: NetworkMonitorLike | null;
   cdpSession: unknown | null;
@@ -71,8 +72,15 @@ function asNetworkCoreContext(ctx: unknown): NetworkCoreContext {
   return ctx as NetworkCoreContext;
 }
 
+function hasStaleContext(ctx: NetworkCoreContext): boolean {
+  return ctx.contextSwitchPending === true;
+}
+
 export function isNetworkEnabledCore(ctx: unknown): boolean {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return false;
+  }
   return (
     (coreCtx.networkMonitor?.isEnabled() ?? false) ||
     (coreCtx.playwrightNetworkMonitor?.isEnabled() ?? false)
@@ -81,6 +89,15 @@ export function isNetworkEnabledCore(ctx: unknown): boolean {
 
 export function getNetworkStatusCore(ctx: unknown): NetworkStatus {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return {
+      enabled: false,
+      requestCount: 0,
+      responseCount: 0,
+      listenerCount: 0,
+      cdpSessionActive: false,
+    };
+  }
   if (coreCtx.playwrightNetworkMonitor) {
     return coreCtx.playwrightNetworkMonitor.getStatus();
   }
@@ -98,9 +115,12 @@ export function getNetworkStatusCore(ctx: unknown): NetworkStatus {
 
 export function getNetworkRequestsCore(
   ctx: unknown,
-  filter?: NetworkRequestFilter
+  filter?: NetworkRequestFilter,
 ): NetworkRequest[] {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return [];
+  }
   if (coreCtx.playwrightNetworkMonitor) {
     return coreCtx.playwrightNetworkMonitor.getRequests(filter);
   }
@@ -109,9 +129,12 @@ export function getNetworkRequestsCore(
 
 export function getNetworkResponsesCore(
   ctx: unknown,
-  filter?: NetworkResponseFilter
+  filter?: NetworkResponseFilter,
 ): NetworkResponse[] {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return [];
+  }
   if (coreCtx.playwrightNetworkMonitor) {
     return coreCtx.playwrightNetworkMonitor.getResponses(filter);
   }
@@ -120,6 +143,9 @@ export function getNetworkResponsesCore(
 
 export function getNetworkActivityCore(ctx: unknown, requestId: string): NetworkActivity {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return {};
+  }
   if (coreCtx.playwrightNetworkMonitor) {
     return coreCtx.playwrightNetworkMonitor.getActivity(requestId);
   }
@@ -128,14 +154,19 @@ export function getNetworkActivityCore(ctx: unknown, requestId: string): Network
 
 export async function getResponseBodyCore(
   ctx: unknown,
-  requestId: string
+  requestId: string,
 ): Promise<NetworkResponseBody | null> {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return null;
+  }
   if (coreCtx.playwrightNetworkMonitor) {
     return coreCtx.playwrightNetworkMonitor.getResponseBody(requestId);
   }
   if (!coreCtx.networkMonitor) {
-    logger.error('Network monitoring is not enabled. Call enable() with enableNetwork: true first.');
+    logger.error(
+      'Network monitoring is not enabled. Call enable() with enableNetwork: true first.',
+    );
     return null;
   }
   return coreCtx.networkMonitor.getResponseBody(requestId);
@@ -143,6 +174,9 @@ export async function getResponseBodyCore(
 
 export async function getAllJavaScriptResponsesCore(ctx: unknown): Promise<NetworkRecord[]> {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return [];
+  }
   if (coreCtx.playwrightNetworkMonitor) {
     return coreCtx.playwrightNetworkMonitor.getAllJavaScriptResponses();
   }
@@ -210,6 +244,15 @@ export async function resetInjectedInterceptorsCore(ctx: unknown): Promise<{
 
 export function getNetworkStatsCore(ctx: unknown): NetworkStats {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return {
+      totalRequests: 0,
+      totalResponses: 0,
+      byMethod: {},
+      byStatus: {},
+      byType: {},
+    };
+  }
   if (coreCtx.playwrightNetworkMonitor) {
     return coreCtx.playwrightNetworkMonitor.getStats();
   }
@@ -224,30 +267,53 @@ export function getNetworkStatsCore(ctx: unknown): NetworkStats {
   );
 }
 
-export async function injectXHRInterceptorCore(ctx: unknown): Promise<void> {
+export async function injectXHRInterceptorCore(
+  ctx: unknown,
+  options?: { persistent?: boolean },
+): Promise<void> {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    throw new PrerequisiteError(
+      'Network monitoring is not enabled. Call enable() with enableNetwork: true first.',
+    );
+  }
   if (coreCtx.playwrightNetworkMonitor) {
-    return coreCtx.playwrightNetworkMonitor.injectXHRInterceptor();
+    return coreCtx.playwrightNetworkMonitor.injectXHRInterceptor(options);
   }
   if (!coreCtx.networkMonitor) {
-    throw new PrerequisiteError('Network monitoring is not enabled. Call enable() with enableNetwork: true first.');
+    throw new PrerequisiteError(
+      'Network monitoring is not enabled. Call enable() with enableNetwork: true first.',
+    );
   }
-  return coreCtx.networkMonitor.injectXHRInterceptor();
+  return coreCtx.networkMonitor.injectXHRInterceptor(options);
 }
 
-export async function injectFetchInterceptorCore(ctx: unknown): Promise<void> {
+export async function injectFetchInterceptorCore(
+  ctx: unknown,
+  options?: { persistent?: boolean },
+): Promise<void> {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    throw new PrerequisiteError(
+      'Network monitoring is not enabled. Call enable() with enableNetwork: true first.',
+    );
+  }
   if (coreCtx.playwrightNetworkMonitor) {
-    return coreCtx.playwrightNetworkMonitor.injectFetchInterceptor();
+    return coreCtx.playwrightNetworkMonitor.injectFetchInterceptor(options);
   }
   if (!coreCtx.networkMonitor) {
-    throw new PrerequisiteError('Network monitoring is not enabled. Call enable() with enableNetwork: true first.');
+    throw new PrerequisiteError(
+      'Network monitoring is not enabled. Call enable() with enableNetwork: true first.',
+    );
   }
-  return coreCtx.networkMonitor.injectFetchInterceptor();
+  return coreCtx.networkMonitor.injectFetchInterceptor(options);
 }
 
 export async function getXHRRequestsCore(ctx: unknown): Promise<NetworkRecord[]> {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return [];
+  }
   if (coreCtx.playwrightNetworkMonitor) {
     return coreCtx.playwrightNetworkMonitor.getXHRRequests();
   }
@@ -259,6 +325,9 @@ export async function getXHRRequestsCore(ctx: unknown): Promise<NetworkRecord[]>
 
 export async function getFetchRequestsCore(ctx: unknown): Promise<NetworkRecord[]> {
   const coreCtx = asNetworkCoreContext(ctx);
+  if (hasStaleContext(coreCtx)) {
+    return [];
+  }
   if (coreCtx.playwrightNetworkMonitor) {
     return coreCtx.playwrightNetworkMonitor.getFetchRequests();
   }

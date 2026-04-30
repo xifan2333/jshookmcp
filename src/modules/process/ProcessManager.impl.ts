@@ -11,15 +11,16 @@ import {
   WIN_DEBUG_PORT_POLL_INTERVAL_MS,
 } from '@src/constants';
 import { ScriptLoader } from '@native/ScriptLoader';
-import { BrowserDiscovery, BrowserInfo } from '@modules/browser/BrowserDiscovery';
+import { BrowserDiscovery, type BrowserInfo } from '@modules/browser/BrowserDiscovery';
 import { findChromiumProcessesWithConfig } from '@modules/process/ProcessManager.chromium';
 import {
   DEFAULT_CHROMIUM_CONFIG,
   type ChromiumProcess,
-  type ProcessInfo,
   type TargetAppConfig,
   type WindowInfo,
+  type ProcessInfo,
 } from '@modules/process/ProcessManager.types';
+import { ProcessRegistry } from '@utils/ProcessRegistry';
 
 export {
   DEFAULT_CHROMIUM_CONFIG,
@@ -27,9 +28,21 @@ export {
   type ProcessInfo,
   type TargetAppConfig,
   type WindowInfo,
-} from '@modules/process/ProcessManager.types';
+};
 
 const execAsync = promisify(exec);
+const PROCESS_SNAPSHOT_CACHE_TTL_MS = 3000;
+
+interface ProcessSnapshotEntry {
+  expiresAt: number;
+  snapshot: ProcessInfo[];
+  byPid: Map<number, ProcessInfo>;
+  lastDelta: {
+    added: ProcessInfo[];
+    removed: ProcessInfo[];
+    changed: Array<{ before: ProcessInfo; after: ProcessInfo }>;
+  };
+}
 
 /** Strip PowerShell-special characters from a pattern to prevent injection. */
 function sanitizePsPattern(s: string): string {
@@ -48,6 +61,7 @@ export class ProcessManager {
   private powershellPath: string = 'powershell.exe';
   private scriptLoader: ScriptLoader;
   private browserDiscovery: BrowserDiscovery;
+  private processCache = new Map<string, ProcessSnapshotEntry>();
 
   constructor() {
     this.scriptLoader = new ScriptLoader();
@@ -61,8 +75,14 @@ export class ProcessManager {
   async findProcesses(pattern: string): Promise<ProcessInfo[]> {
     try {
       const normalizedPattern = sanitizePsPattern(String(pattern || '').trim());
+      const cacheKey = normalizedPattern.toLowerCase() || '*';
+      const now = Date.now();
+      const cachedEntry = this.processCache.get(cacheKey);
 
-      // Use direct PowerShell command instead of script embedding
+      if (cachedEntry && cachedEntry.expiresAt > now) {
+        return cachedEntry.snapshot;
+      }
+
       let psCommand: string;
       if (normalizedPattern) {
         psCommand = `Get-Process -Name "*${normalizedPattern.replace(/"/g, '""')}*" -ErrorAction SilentlyContinue | Select-Object Id, ProcessName, Path, MainWindowTitle, MainWindowHandle, CPU, WorkingSet64 | ConvertTo-Json -Compress`;
@@ -72,26 +92,40 @@ export class ProcessManager {
 
       const { stdout } = await execAsync(
         `${this.powershellPath} -NoProfile -Command "${psCommand}"`,
-        { maxBuffer: PROCESS_LIST_MAX_BUFFER_BYTES }
+        { maxBuffer: PROCESS_LIST_MAX_BUFFER_BYTES },
       );
 
-      const processes: ProcessInfo[] = [];
       const lines = stdout.trim();
+      const processes: ProcessInfo[] = [];
 
-      if (!lines || lines === 'null' || lines === '') {
-        return processes;
+      if (lines && lines !== 'null') {
+        const data = JSON.parse(lines);
+        const procList = Array.isArray(data) ? data : [data];
+
+        for (const proc of procList) {
+          processes.push({
+            pid: proc.Id,
+            name: proc.ProcessName,
+            executablePath: proc.Path,
+          });
+        }
       }
 
-      const data = JSON.parse(lines);
-      const procList = Array.isArray(data) ? data : [data];
-
-      for (const proc of procList) {
-        processes.push({
-          pid: proc.Id,
-          name: proc.ProcessName,
-          executablePath: proc.Path,
-        });
+      const byPid = new Map<number, ProcessInfo>();
+      for (const process of processes) {
+        byPid.set(process.pid, process);
       }
+
+      const lastDelta = this.computeProcessDiff(
+        cachedEntry?.byPid ?? new Map<number, ProcessInfo>(),
+        byPid,
+      );
+      this.processCache.set(cacheKey, {
+        expiresAt: now + PROCESS_SNAPSHOT_CACHE_TTL_MS,
+        snapshot: processes,
+        byPid,
+        lastDelta,
+      });
 
       const patternStr = normalizedPattern.length > 0 ? `'${normalizedPattern}'` : 'all';
       logger.info(`Found ${processes.length} processes matching ${patternStr}`);
@@ -100,6 +134,39 @@ export class ProcessManager {
       logger.error(`Failed to find processes with pattern '${pattern}':`, error);
       return [];
     }
+  }
+
+  private computeProcessDiff(
+    previousByPid: Map<number, ProcessInfo>,
+    nextByPid: Map<number, ProcessInfo>,
+  ): ProcessSnapshotEntry['lastDelta'] {
+    const added: ProcessInfo[] = [];
+    const removed: ProcessInfo[] = [];
+    const changed: Array<{ before: ProcessInfo; after: ProcessInfo }> = [];
+
+    for (const [pid, nextProcess] of nextByPid) {
+      const previousProcess = previousByPid.get(pid);
+      if (!previousProcess) {
+        added.push(nextProcess);
+        continue;
+      }
+
+      if (
+        previousProcess.pid !== nextProcess.pid ||
+        previousProcess.name !== nextProcess.name ||
+        previousProcess.executablePath !== nextProcess.executablePath
+      ) {
+        changed.push({ before: previousProcess, after: nextProcess });
+      }
+    }
+
+    for (const [pid, previousProcess] of previousByPid) {
+      if (!nextByPid.has(pid)) {
+        removed.push(previousProcess);
+      }
+    }
+
+    return { added, removed, changed };
   }
 
   /**
@@ -112,7 +179,7 @@ export class ProcessManager {
 
       const { stdout } = await execAsync(
         `${this.powershellPath} -NoProfile -Command "${psCommand}"`,
-        { maxBuffer: 1024 * 1024 }
+        { maxBuffer: 1024 * 1024 },
       );
 
       if (!stdout.trim() || stdout.trim() === 'null') {
@@ -141,12 +208,11 @@ export class ProcessManager {
   async getProcessWindows(pid: number): Promise<WindowInfo[]> {
     try {
       pid = safePid(pid);
-      // Load window enumeration script from external file
       const scriptPath = await this.scriptLoader.getScriptPath('enum-windows.ps1');
 
       const { stdout } = await execAsync(
         `${this.powershellPath} -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}" -TargetPid ${pid}`,
-        { maxBuffer: 1024 * 1024 }
+        { maxBuffer: 1024 * 1024 },
       );
 
       if (!stdout.trim() || stdout.trim() === 'null') {
@@ -179,7 +245,9 @@ export class ProcessManager {
    * @param config Optional configuration for target app discovery
    * @returns ChromiumProcess with all process types and target window
    */
-  async findChromiumProcesses(config: TargetAppConfig = DEFAULT_CHROMIUM_CONFIG): Promise<ChromiumProcess> {
+  async findChromiumProcesses(
+    config: TargetAppConfig = DEFAULT_CHROMIUM_CONFIG,
+  ): Promise<ChromiumProcess> {
     return findChromiumProcessesWithConfig(config, {
       findProcesses: (pattern) => this.findProcesses(pattern),
       getProcessCommandLine: (pid) => this.getProcessCommandLine(pid),
@@ -207,7 +275,7 @@ export class ProcessManager {
 
       const { stdout } = await execAsync(
         `${this.powershellPath} -NoProfile -Command "${psCommand}"`,
-        { maxBuffer: 1024 * 1024 }
+        { maxBuffer: 1024 * 1024 },
       );
 
       if (!stdout.trim() || stdout.trim() === 'null') {
@@ -228,32 +296,30 @@ export class ProcessManager {
   /**
    * Check if a process has a debug port enabled
    */
-  async checkDebugPort(pid: number): Promise<number | null> {
+  async checkDebugPort(pid: number, options?: { commandLine?: string }): Promise<number | null> {
     try {
       pid = safePid(pid);
-      // Check for --remote-debugging-port in command line
-      const { commandLine } = await this.getProcessCommandLine(pid);
+      const commandLine =
+        options?.commandLine ?? (await this.getProcessCommandLine(pid)).commandLine;
 
       if (commandLine) {
         const match = commandLine.match(/--remote-debugging-port=(\d+)/);
-        if (match && match[1]) {
+        if (match?.[1]) {
           return parseInt(match[1], 10);
         }
       }
 
-      // Check listening ports for the process
       const psCommand = `Get-NetTCPConnection -OwningProcess ${pid} -State Listen -ErrorAction SilentlyContinue | Select-Object LocalPort | ConvertTo-Json -Compress`;
 
       const { stdout } = await execAsync(
         `${this.powershellPath} -NoProfile -Command "${psCommand}"`,
-        { maxBuffer: 1024 * 1024 }
+        { maxBuffer: 1024 * 1024 },
       );
 
       if (stdout.trim() && stdout.trim() !== 'null') {
         const data = JSON.parse(stdout.trim());
         const ports = Array.isArray(data) ? data : [data];
 
-        // Common debug ports
         for (const port of ports) {
           if (DEBUG_PORT_CANDIDATES.includes(port.LocalPort)) {
             return port.LocalPort;
@@ -276,8 +342,8 @@ export class ProcessManager {
     try {
       const psCommand = `Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 OwningProcess | ConvertTo-Json -Compress`;
       const { stdout } = await execAsync(
-        `${this.powershellPath} -NoProfile -Command \"${psCommand}\"`,
-        { maxBuffer: 1024 * 1024 }
+        `${this.powershellPath} -NoProfile -Command "${psCommand}"`,
+        { maxBuffer: 1024 * 1024 },
       );
 
       if (!stdout.trim() || stdout.trim() === 'null') {
@@ -300,7 +366,7 @@ export class ProcessManager {
   async launchWithDebug(
     executablePath: string,
     debugPort: number = DEFAULT_DEBUG_PORT,
-    args: string[] = []
+    args: string[] = [],
   ): Promise<ProcessInfo | null> {
     try {
       const debugArgs = [`--remote-debugging-port=${debugPort}`, ...args];
@@ -311,6 +377,7 @@ export class ProcessManager {
       });
 
       child.unref();
+      ProcessRegistry.register(child);
       const childPid = child.pid || 0;
       const executableName = executablePath.split(/[\\/]/).pop() || 'unknown';
 
@@ -348,7 +415,7 @@ export class ProcessManager {
           }
         }
 
-        await new Promise(resolve => setTimeout(resolve, WIN_DEBUG_PORT_POLL_INTERVAL_MS));
+        await new Promise((resolve) => setTimeout(resolve, WIN_DEBUG_PORT_POLL_INTERVAL_MS));
       }
 
       logger.info(`Launched process with debug port ${debugPort}:`, {
@@ -390,7 +457,7 @@ export class ProcessManager {
 
       await execAsync(
         `${this.powershellPath} -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}" -TargetPid ${normalizedPid} -DllPath '${escapedDllPath}'`,
-        { maxBuffer: 1024 * 1024 }
+        { maxBuffer: 1024 * 1024 },
       );
 
       logger.warn('DLL injection is disabled for safety in this implementation');
@@ -414,10 +481,9 @@ export class ProcessManager {
       const normalizedPid = Math.trunc(pid);
       const psCommand = `Stop-Process -Id ${normalizedPid} -Force -ErrorAction SilentlyContinue; Write-Output "Process ${normalizedPid} killed"`;
 
-      await execAsync(
-        `${this.powershellPath} -NoProfile -Command "${psCommand}"`,
-        { maxBuffer: 1024 * 1024 }
-      );
+      await execAsync(`${this.powershellPath} -NoProfile -Command "${psCommand}"`, {
+        maxBuffer: 1024 * 1024,
+      });
 
       logger.info(`Process ${normalizedPid} killed successfully`);
       return true;

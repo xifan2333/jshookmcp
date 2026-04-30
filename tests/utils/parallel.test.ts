@@ -13,10 +13,14 @@ describe('parallel utilities', () => {
   });
 
   it('parallelExecute marks timed-out tasks as failed', async () => {
-    const results = await parallelExecute([1], async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      return 1;
-    }, { timeout: 10 });
+    const results = await parallelExecute(
+      [1],
+      async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return 1;
+      },
+      { timeout: 10 },
+    );
 
     expect(results[0]?.success).toBe(false);
     expect(results[0]?.error?.message).toContain('Task timeout');
@@ -25,13 +29,17 @@ describe('parallel utilities', () => {
   it('parallelExecute retries failed task when retryOnError is enabled', async () => {
     vi.useFakeTimers();
     let attempts = 0;
-    const promise = parallelExecute([1], async () => {
-      attempts++;
-      if (attempts === 1) {
-        throw new Error('first failure');
-      }
-      return 42;
-    }, { retryOnError: true, maxRetries: 1, timeout: 5000 });
+    const promise = parallelExecute(
+      [1],
+      async () => {
+        attempts++;
+        if (attempts === 1) {
+          throw new Error('first failure');
+        }
+        return 42;
+      },
+      { retryOnError: true, maxRetries: 1, timeout: 5000 },
+    );
 
     await vi.advanceTimersByTimeAsync(1000);
     const results = await promise;
@@ -89,5 +97,33 @@ describe('parallel utilities', () => {
     vi.useRealTimers();
 
     expect(done).toBe(true);
+  });
+
+  it('TaskQueue rejects structural non-error objects', async () => {
+    const queue = new TaskQueue<number, number>(async () => {
+      throw 'String error object';
+    });
+    const p = queue.add(1);
+    await expect(p).rejects.toThrow('String error object');
+  });
+
+  it('RateLimiter forces implicit refill when calling getTokens', async () => {
+    const limiter = new RateLimiter(10, 5);
+    expect(limiter.getTokens()).toBe(10);
+  });
+
+  it('batchProcess re-throws errors during batch failure', async () => {
+    const executor = vi.fn().mockRejectedValue(new Error('Batch crash'));
+    await expect(batchProcess([1, 2], executor, 2)).rejects.toThrow('Batch crash');
+  });
+
+  it('TaskQueue returns accurate status metrics', () => {
+    const queue = new TaskQueue<number, number>(async (x) => x, 2);
+    queue.add(1);
+
+    const status = queue.getStatus();
+    expect(status.queueLength).toBeGreaterThanOrEqual(0);
+    expect(status.running).toBeGreaterThanOrEqual(1);
+    expect(status.maxConcurrency).toBe(2);
   });
 });
